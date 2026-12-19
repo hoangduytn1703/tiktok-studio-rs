@@ -1,0 +1,73 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  * {
+    box-sizing: border-box;
+  }
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  ::-webkit-scrollbar-track {
+    background: #0f111a;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: #2b3147;
+    border-radius: 9999px;
+  }
+  ::-webkit-scrollbar-thumb:hover {
+    background: #3d4666;
+  }
+}
+
+.studio-input {
+  @apply w-full rounded-lg bg-surface-900 border border-surface-700 px-3 py-1.5 text-sm text-slate-100 placeholder-slate-500 focus:outline-none focus:border-accent-cyan transition-colors;
+}
+
+.studio-select {
+  @apply w-full rounded-lg bg-surface-900 border border-surface-700 px-2.5 py-1.5 text-sm text-slate-100 focus:outline-none focus:border-accent-cyan transition-colors;
+}
+
+.studio-btn {
+  @apply inline-flex items-center justify-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-all active:scale-[0.98] disabled:opacity-50 disabled:pointer-events-none;
+}
+
+.studio-btn-primary {
+  @apply studio-btn bg-accent hover:bg-accent-hover text-white shadow-sm shadow-accent/20;
+}
+
+.studio-btn-cyan {
+  @apply studio-btn bg-accent-cyan/15 hover:bg-accent-cyan/25 text-accent-cyan border border-accent-cyan/30;
+}
+
+.studio-btn-ghost {
+  @apply studio-btn bg-surface-800 hover:bg-surface-700 text-slate-200 border border-surface-700;
+}
+
+.studio-card {
+  @apply rounded-xl bg-surface-850 border border-surface-700/80 p-4;
+}
+
+@keyframes progress-shimmer {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(200%);
+  }
+}
+
+.progress-shimmer::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    rgba(255, 255, 255, 0.28),
+    transparent
+  );
+  animation: progress-shimmer 1.6s infinite linear;
+}
