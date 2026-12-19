@@ -1,6 +1,7 @@
 mod ai;
 mod assets;
 mod compat;
+mod downloader;
 mod ledger;
 mod media;
 mod models;
@@ -12,6 +13,7 @@ mod text_renderer;
 mod tiktok_tracker;
 mod updater;
 mod whisper;
+mod workspace;
 
 use crate::models::*;
 use crate::queue::QueueEngine;
@@ -44,6 +46,17 @@ fn show_main_window(app: &AppHandle) {
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
+    }
+}
+
+fn apply_native_window_theme(app: &AppHandle, theme: &str) {
+    if let Some(win) = app.get_webview_window("main") {
+        let native_theme = if theme.eq_ignore_ascii_case("light") {
+            tauri::Theme::Light
+        } else {
+            tauri::Theme::Dark
+        };
+        let _ = win.set_theme(Some(native_theme));
     }
 }
 
@@ -89,6 +102,7 @@ fn handle_quit_with_confirm(app: &AppHandle) {
 pub struct AppState {
     pub config: Arc<RwLock<AppConfig>>,
     pub queue: Arc<QueueEngine>,
+    pub downloader: Arc<downloader::YouTubeDownloader>,
     pub data_dir: PathBuf,
     pub sys: Arc<RwLock<System>>,
 }
@@ -125,11 +139,6 @@ fn load_or_init_config(data_dir: &Path) -> AppConfig {
         if let Ok(raw) = std::fs::read_to_string(&cfg_path) {
             if let Ok(mut cfg) = serde_json::from_str::<AppConfig>(&raw) {
                 ensure_default_templates(&mut cfg);
-                if cfg.channels.is_empty()
-                    || (cfg.channels.len() == 1 && cfg.channels.contains_key("default"))
-                {
-                    cfg.channels = AppConfig::default().channels;
-                }
                 if cfg.ai.gemini_model == "gemini-2.5-flash"
                     || cfg.ai.gemini_model == "gemini-2.0-flash"
                     || cfg.ai.gemini_model == "gemini-3.8-flash"
@@ -200,13 +209,19 @@ fn get_config(state: State<'_, AppState>) -> AppConfig {
 }
 
 #[tauri::command]
-fn update_config(state: State<'_, AppState>, config: AppConfig) -> Result<AppConfig, String> {
+fn update_config(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    config: AppConfig,
+) -> Result<AppConfig, String> {
+    let theme_choice = config.theme.clone();
     {
         let mut guard = state.config.write();
         *guard = config.clone();
         ensure_default_templates(&mut guard);
     }
     state.save_config()?;
+    apply_native_window_theme(&app, &theme_choice);
     Ok(state.config.read().clone())
 }
 
@@ -271,8 +286,273 @@ fn clear_logs(state: State<'_, AppState>) {
 }
 
 #[tauri::command]
-fn enqueue_job(app: AppHandle, state: State<'_, AppState>, job: RenderJob) -> RenderJob {
+fn enqueue_job(app: AppHandle, state: State<'_, AppState>, mut job: RenderJob) -> RenderJob {
+    if job.max_download_retries == 0 {
+        job.max_download_retries = state.config.read().download_max_retries;
+    }
     state.queue.enqueue_job(&app, job)
+}
+
+// ===== JSON_V1 / JSON_V2 Workspace (CAN_LAM / DA_XONG / BI_LOI) Commands =====
+
+#[tauri::command]
+fn get_workspace_dirs(state: State<'_, AppState>) -> WorkspaceDirsInfo {
+    let cfg = state.config.read().clone();
+    workspace::ensure_workspace_dirs(&cfg, &state.data_dir)
+        .unwrap_or_else(|_| workspace::get_workspace_dirs(&cfg, &state.data_dir))
+}
+
+#[tauri::command]
+fn list_workspace_jsons(
+    state: State<'_, AppState>,
+    version_filter: String,
+    bucket: String,
+) -> Vec<WorkspaceJsonEntry> {
+    let cfg = state.config.read().clone();
+    workspace::list_workspace_jsons(&cfg, &state.data_dir, &version_filter, &bucket)
+}
+
+#[tauri::command]
+fn upload_jsons_to_can_lam(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    paths: Vec<String>,
+) -> Result<WorkspaceUploadResult, String> {
+    let cfg = state.config.read().clone();
+    let res = workspace::upload_jsons_to_can_lam(&cfg, &state.data_dir, &paths)
+        .map_err(|e| e.to_string())?;
+    let total = res.uploaded_v1 + res.uploaded_v2;
+    if total > 0 {
+        state.queue.push_log(
+            &app,
+            "success",
+            None,
+            format!(
+                "[JSON] Uploaded {} file(s) into CAN_LAM (V1: {}, V2: {})",
+                total, res.uploaded_v1, res.uploaded_v2
+            ),
+        );
+        let _ = app.emit("workspace-updated", true);
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+fn save_job_to_can_lam(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    job: RenderJob,
+    enqueue_now: bool,
+) -> Result<String, String> {
+    let cfg = state.config.read().clone();
+    let (saved_path, wired_job) =
+        workspace::save_job_to_can_lam(&cfg, &state.data_dir, job).map_err(|e| e.to_string())?;
+    let _ = app.emit("workspace-updated", true);
+    if enqueue_now {
+        state.queue.is_paused.store(false, Ordering::Relaxed);
+        state.queue.enqueue_job(&app, wired_job);
+    }
+    Ok(saved_path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn enqueue_all_can_lam(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    version_filter: String,
+    sequential: Option<bool>,
+) -> Result<usize, String> {
+    let cfg = state.config.read().clone();
+    state
+        .queue
+        .sequential_mode
+        .store(sequential.unwrap_or(false), Ordering::Relaxed);
+    let entries = workspace::list_workspace_jsons(&cfg, &state.data_dir, &version_filter, "CAN_LAM");
+    if entries.is_empty() {
+        return Ok(0);
+    }
+
+    // Avoid queueing a CAN_LAM file that is already active/pending in the queue
+    let active_paths: std::collections::HashSet<String> = state
+        .queue
+        .jobs
+        .read()
+        .iter()
+        .filter(|j| {
+            matches!(
+                j.status,
+                JobStatus::Pending
+                    | JobStatus::Downloading
+                    | JobStatus::Transcribing
+                    | JobStatus::Rendering
+            )
+        })
+        .filter_map(|j| j.source_json_path.as_ref().map(|s| s.to_lowercase()))
+        .collect();
+
+    state.queue.is_paused.store(false, Ordering::Relaxed);
+    let mut queued = 0usize;
+    for entry in entries {
+        if active_paths.contains(&entry.path.to_lowercase()) {
+            continue;
+        }
+        match workspace::load_can_lam_job_for_queue(
+            Path::new(&entry.path),
+            &entry.version,
+            &cfg,
+            &state.data_dir,
+        ) {
+            Ok(job) => {
+                state.queue.enqueue_job(&app, job);
+                queued += 1;
+            }
+            Err(err) => {
+                state.queue.push_log(
+                    &app,
+                    "error",
+                    None,
+                    format!("[JSON] Cannot parse {}: {}", entry.filename, err),
+                );
+            }
+        }
+    }
+    Ok(queued)
+}
+
+#[tauri::command]
+fn move_workspace_json(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+    target_bucket: String,
+) -> Result<String, String> {
+    let cfg = state.config.read().clone();
+    let dst = workspace::move_workspace_json(
+        &cfg,
+        &state.data_dir,
+        Path::new(&path),
+        &target_bucket,
+    )
+    .map_err(|e| e.to_string())?;
+    let _ = app.emit("workspace-updated", true);
+    Ok(dst.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn retry_all_failed_jsons(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    version_filter: String,
+    start_now: bool,
+) -> Result<usize, String> {
+    let cfg = state.config.read().clone();
+    let moved = workspace::move_all_failed_to_can_lam(&cfg, &state.data_dir, &version_filter)
+        .map_err(|e| e.to_string())?;
+    let count = moved.len();
+    let _ = app.emit("workspace-updated", true);
+    if start_now && count > 0 {
+        state.queue.is_paused.store(false, Ordering::Relaxed);
+        for p in moved {
+            let ver = if p.to_string_lossy().to_lowercase().contains("json_v1") {
+                "v1"
+            } else {
+                "v2"
+            };
+            if let Ok(job) = workspace::load_can_lam_job_for_queue(&p, ver, &cfg, &state.data_dir) {
+                state.queue.enqueue_job(&app, job);
+            }
+        }
+    }
+    Ok(count)
+}
+
+#[tauri::command]
+fn delete_workspace_json(app: AppHandle, path: String) -> Result<(), String> {
+    let p = Path::new(&path);
+    if p.is_file() {
+        std::fs::remove_file(p).map_err(|e| e.to_string())?;
+        let _ = app.emit("workspace-updated", true);
+    }
+    Ok(())
+}
+
+// ===== Standalone YouTube Batch Downloader with Rollback Retry =====
+
+#[tauri::command]
+fn ytdl_get_tasks(state: State<'_, AppState>) -> (Vec<DownloadTaskItem>, bool) {
+    (
+        state.downloader.tasks.read().clone(),
+        state.downloader.is_running.load(Ordering::Relaxed),
+    )
+}
+
+#[tauri::command]
+fn ytdl_add_and_start(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    urls: Vec<String>,
+    output_dir: String,
+    quality: String,
+    max_retries: Option<u32>,
+) -> Result<Vec<DownloadTaskItem>, String> {
+    let cfg = state.config.read().clone();
+    let out_dir = if output_dir.trim().is_empty() {
+        if !cfg.hardware.output_dir.trim().is_empty() {
+            PathBuf::from(&cfg.hardware.output_dir)
+                .join("YouTube_Downloads")
+                .to_string_lossy()
+                .to_string()
+        } else {
+            state
+                .data_dir
+                .join("YouTube_Downloads")
+                .to_string_lossy()
+                .to_string()
+        }
+    } else {
+        output_dir.trim().to_string()
+    };
+    let retries = max_retries.unwrap_or(cfg.download_max_retries).min(5);
+    let added = state
+        .downloader
+        .enqueue_urls(&app, urls, out_dir, quality, retries);
+    downloader::start_downloader_worker(
+        app,
+        state.downloader.clone(),
+        state.queue.clone(),
+        cfg,
+    );
+    Ok(added)
+}
+
+#[tauri::command]
+fn ytdl_retry_failed(app: AppHandle, state: State<'_, AppState>) -> usize {
+    let count = state.downloader.retry_failed(&app);
+    if count > 0 {
+        let cfg = state.config.read().clone();
+        downloader::start_downloader_worker(
+            app,
+            state.downloader.clone(),
+            state.queue.clone(),
+            cfg,
+        );
+    }
+    count
+}
+
+#[tauri::command]
+fn ytdl_stop(app: AppHandle, state: State<'_, AppState>) {
+    state.downloader.stop_batch(&app);
+}
+
+#[tauri::command]
+fn ytdl_remove_task(app: AppHandle, state: State<'_, AppState>, id: String) {
+    state.downloader.remove_task(&app, &id);
+}
+
+#[tauri::command]
+fn ytdl_clear_completed(app: AppHandle, state: State<'_, AppState>) {
+    state.downloader.clear_completed(&app);
 }
 
 #[tauri::command]
@@ -1196,8 +1476,11 @@ pub fn run() {
                 .unwrap_or_else(|_| PathBuf::from("./data"));
             updater::cleanup_old_update_backup();
             let cfg = load_or_init_config(&data_dir);
+            apply_native_window_theme(app.handle(), &cfg.theme);
+            let _ = workspace::ensure_workspace_dirs(&cfg, &data_dir);
             let config_arc = Arc::new(RwLock::new(cfg));
             let queue_arc = Arc::new(QueueEngine::default());
+            let downloader_arc = Arc::new(downloader::YouTubeDownloader::default());
             let sys_arc = Arc::new(RwLock::new(System::new_all()));
 
             queue::spawn_queue_dispatcher(
@@ -1233,6 +1516,7 @@ pub fn run() {
             app.manage(AppState {
                 config: config_arc,
                 queue: queue_arc,
+                downloader: downloader_arc,
                 data_dir,
                 sys: sys_arc,
             });
@@ -1337,6 +1621,20 @@ pub fn run() {
             get_logs,
             clear_logs,
             enqueue_job,
+            get_workspace_dirs,
+            list_workspace_jsons,
+            upload_jsons_to_can_lam,
+            save_job_to_can_lam,
+            enqueue_all_can_lam,
+            move_workspace_json,
+            retry_all_failed_jsons,
+            delete_workspace_json,
+            ytdl_get_tasks,
+            ytdl_add_and_start,
+            ytdl_retry_failed,
+            ytdl_stop,
+            ytdl_remove_task,
+            ytdl_clear_completed,
             import_job_files,
             parse_job_json_text,
             export_job_json,
@@ -2015,6 +2313,121 @@ mod tests {
         assert!(!updater::is_newer_version("1.2.0", "1.1.9"));
     }
 
+    #[test]
+    fn test_workspace_multi_json_upload_and_rollback_retry_order() {
+        let tmp = std::env::temp_dir().join(format!("tt_ws_test_{}", uuid::Uuid::new_v4()));
+        let src_dir = tmp.join("incoming");
+        let ws_dir = tmp.join("workspace");
+        let data_dir = tmp.join("data");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let v1_json = src_dir.join("clip_v1.json");
+        std::fs::write(
+            &v1_json,
+            r#"{"url":"https://youtu.be/dQw4w9WgXcQ","title_top":"V1 Title","cuts":[{"start":"00:10","end":"01:15","title_bottom":"Part 1"}]}"#,
+        )
+        .unwrap();
+        let v2_json = src_dir.join("clip_v2.json");
+        std::fs::write(
+            &v2_json,
+            r#"{"version":"v2","source_video":"https://youtu.be/dQw4w9WgXcQ","template":"tem2","top_content":"V2 Title","bot_content":"Part 1","parts":[{"start":0,"end":70,"flip":false}]}"#,
+        )
+        .unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.workspace_dir = ws_dir.to_string_lossy().to_string();
+
+        // 1. Multi-JSON upload auto-sorts V1 -> JSON_V1/CAN_LAM and V2 -> JSON_V2/CAN_LAM
+        let up = workspace::upload_jsons_to_can_lam(
+            &cfg,
+            &data_dir,
+            &[
+                v1_json.to_string_lossy().to_string(),
+                v2_json.to_string_lossy().to_string(),
+            ],
+        )
+        .expect("upload failed");
+        assert_eq!(up.uploaded_v1, 1);
+        assert_eq!(up.uploaded_v2, 1);
+        assert!(up.errors.is_empty());
+
+        let pending = workspace::list_workspace_jsons(&cfg, &data_dir, "all", "CAN_LAM");
+        assert_eq!(pending.len(), 2);
+
+        // 2. Move V1 -> DA_XONG and V2 -> BI_LOI, then retry all failed back to CAN_LAM
+        let p_v1 = pending.iter().find(|x| x.version == "v1").unwrap();
+        let p_v2 = pending.iter().find(|x| x.version == "v2").unwrap();
+        workspace::move_workspace_json(&cfg, &data_dir, Path::new(&p_v1.path), "DA_XONG")
+            .expect("move to DA_XONG");
+        workspace::move_workspace_json(&cfg, &data_dir, Path::new(&p_v2.path), "BI_LOI")
+            .expect("move to BI_LOI");
+
+        assert_eq!(
+            workspace::list_workspace_jsons(&cfg, &data_dir, "all", "DA_XONG").len(),
+            1
+        );
+        assert_eq!(
+            workspace::list_workspace_jsons(&cfg, &data_dir, "all", "BI_LOI").len(),
+            1
+        );
+
+        let retried = workspace::move_all_failed_to_can_lam(&cfg, &data_dir, "all")
+            .expect("retry all failed");
+        assert_eq!(retried.len(), 1);
+        assert_eq!(
+            workspace::list_workspace_jsons(&cfg, &data_dir, "all", "CAN_LAM").len(),
+            1
+        );
+
+        // 3. Verify YouTube rollback retry strictly runs all fresh links before retrying deferred links
+        let dl = downloader::YouTubeDownloader::default();
+        {
+            let mut list = dl.tasks.write();
+            for (id, url) in [("t1", "https://youtu.be/11111111111"), ("t2", "https://youtu.be/22222222222"), ("t3", "https://youtu.be/33333333333")] {
+                list.push(DownloadTaskItem {
+                    id: id.into(),
+                    url: url.into(),
+                    title: id.into(),
+                    status: "pending".into(),
+                    progress: 0.0,
+                    speed_text: String::new(),
+                    output_path: None,
+                    retry_count: 0,
+                    max_retries: 2,
+                    last_error: None,
+                    quality: "1080p".into(),
+                    output_dir: tmp.to_string_lossy().to_string(),
+                });
+            }
+        }
+        // First pick is t1
+        assert_eq!(dl.pick_next_task_id(), Some(("t1".into(), false)));
+        // Simulate t1 failing -> moved to back as deferred
+        {
+            let mut list = dl.tasks.write();
+            let mut t1 = list.remove(0);
+            t1.status = "deferred".into();
+            t1.retry_count = 1;
+            list.push(t1);
+        }
+        // Next pick MUST be fresh t2 (NOT t1!)
+        assert_eq!(dl.pick_next_task_id(), Some(("t2".into(), false)));
+        // Complete t2 and t3
+        {
+            let mut list = dl.tasks.write();
+            for item in list.iter_mut() {
+                if item.id == "t2" || item.id == "t3" {
+                    item.status = "completed".into();
+                }
+            }
+        }
+        // Only AFTER t2 and t3 finish does t1 get picked as a rollback retry pass!
+        assert_eq!(dl.pick_next_task_id(), Some(("t1".into(), true)));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     #[tokio::test]
     async fn test_uniqueify_progress_bar_split_screen_and_outro_gpu_render() {
         let cfg = AppConfig::default();
@@ -2177,6 +2590,57 @@ mod tests {
             out_mp4.display()
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_schedule_preconfig_template_and_json_preservation() {
+        let cfg = AppConfig::default();
+
+        // 1) When schedule leaves template_override_id & channel_override_id empty -> keeps JSON legacy style
+        let mut job_from_json = RenderJob::default();
+        job_from_json.source_format = "v1".into();
+        job_from_json.template_id = "v1_classic".into();
+        job_from_json.legacy_font = Some("6".into());
+        job_from_json.legacy_text_color = Some("2".into());
+        job_from_json.legacy_bg_color = Some("10".into());
+
+        let task_keep_json = ScheduledTask::default();
+        scheduler::apply_schedule_overrides(&mut job_from_json, &task_keep_json, &cfg);
+        assert_eq!(job_from_json.legacy_font.as_deref(), Some("6"));
+        let resolved_json = compat::resolve_effective_template(&job_from_json, &cfg);
+        assert_eq!(resolved_json.top_text.text_color, "#FFE600");
+        assert_eq!(resolved_json.top_text.box_color, "#CA8A04");
+
+        // 2) When schedule picks a saved template -> clears legacy 1-10 codes so saved template applies 100%
+        let mut job_with_tpl = job_from_json.clone();
+        let mut task_saved_tpl = ScheduledTask::default();
+        task_saved_tpl.template_override_id = "viral_blur".into();
+        scheduler::apply_schedule_overrides(&mut job_with_tpl, &task_saved_tpl, &cfg);
+        assert_eq!(job_with_tpl.template_id, "viral_blur");
+        assert!(job_with_tpl.legacy_font.is_none());
+        assert!(job_with_tpl.legacy_text_color.is_none());
+        assert!(job_with_tpl.legacy_bg_color.is_none());
+
+        let resolved_tpl = compat::resolve_effective_template(&job_with_tpl, &cfg);
+        let expected_viral = cfg.templates.get("viral_blur").expect("viral_blur template");
+        assert_eq!(resolved_tpl.top_text.text_color, expected_viral.top_text.text_color);
+        assert_eq!(resolved_tpl.top_text.box_color, expected_viral.top_text.box_color);
+        assert_eq!(resolved_tpl.bottom_text.text_color, expected_viral.bottom_text.text_color);
+
+        // 3) Verify bottom_same_as_top mirrors top_text style while preserving bottom position
+        let mut custom_cfg = cfg.clone();
+        if let Some(t) = custom_cfg.templates.get_mut("viral_blur") {
+            t.bottom_same_as_top = true;
+            t.top_text.box_fit_text = true;
+            t.top_text.box_border_width = 3;
+            t.top_text.box_border_color = "#25F4EE".into();
+            t.bottom_text.y_pct = 84.0;
+        }
+        let mirrored = compat::resolve_effective_template(&job_with_tpl, &custom_cfg);
+        assert!(mirrored.bottom_text.box_fit_text);
+        assert_eq!(mirrored.bottom_text.box_border_width, 3);
+        assert_eq!(mirrored.bottom_text.box_border_color, "#25F4EE");
+        assert!((mirrored.bottom_text.y_pct - 84.0).abs() < 0.01);
     }
 }
 

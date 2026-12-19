@@ -2,6 +2,7 @@ use crate::compat::parse_job_json_file;
 use crate::models::*;
 use crate::notifier;
 use crate::queue::QueueEngine;
+use crate::workspace;
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 use parking_lot::RwLock;
 use std::collections::HashMap;
@@ -237,6 +238,67 @@ pub fn refresh_all_next_runs(schedules: &mut [ScheduledTask]) {
     }
 }
 
+/// Applies optional pre-configured channel/template settings from a ScheduledTask onto a RenderJob.
+/// When a saved template or channel is chosen, legacy 1-10 style codes are cleared so saved settings
+/// apply cleanly without conflict; when left empty, the JSON file's own style is preserved.
+pub fn apply_schedule_overrides(job: &mut RenderJob, task: &ScheduledTask, config: &AppConfig) {
+    job.max_download_retries = config.download_max_retries;
+
+    let ch_id = task.channel_override_id.trim();
+    if !ch_id.is_empty() {
+        if let Some(ch) = config.channels.get(ch_id) {
+            job.channel_id = Some(ch_id.to_string());
+            if config.templates.contains_key(&ch.default_template) {
+                job.template_id = ch.default_template.clone();
+                job.template_override = None;
+                job.legacy_font = None;
+                job.legacy_text_color = None;
+                job.legacy_bg_color = None;
+            }
+            if !ch.default_crop.trim().is_empty() {
+                job.crop_ratio = Some(ch.default_crop.clone());
+            }
+            if !ch.default_bg_code.trim().is_empty() {
+                job.bg_code = Some(ch.default_bg_code.clone());
+            }
+            if ch.default_speed > 0.2 {
+                job.speed_factor = ch.default_speed;
+            }
+            job.auto_sub = ch.default_auto_sub;
+            if !ch.default_hook_video.trim().is_empty() {
+                job.hook_video = Some(ch.default_hook_video.clone());
+            }
+            if !ch.default_outro_video.trim().is_empty() {
+                job.outro_video = Some(ch.default_outro_video.clone());
+            }
+        }
+    }
+
+    let tpl_id = task.template_override_id.trim();
+    if !tpl_id.is_empty() && config.templates.contains_key(tpl_id) {
+        job.template_id = tpl_id.to_string();
+        job.template_override = None;
+        job.legacy_font = None;
+        job.legacy_text_color = None;
+        job.legacy_bg_color = None;
+    }
+}
+
+fn attach_sibling_bucket_dirs(job: &mut RenderJob, file_path: &Path) {
+    if let Some(dir) = file_path.parent() {
+        if let Some(parent) = dir.parent() {
+            let done_dir = parent.join("DA_XONG");
+            let fail_dir = parent.join("BI_LOI");
+            if done_dir.exists() {
+                job.watch_done_dir = Some(done_dir.to_string_lossy().to_string());
+            }
+            if fail_dir.exists() {
+                job.watch_failed_dir = Some(fail_dir.to_string_lossy().to_string());
+            }
+        }
+    }
+}
+
 /// Executes a ScheduledTask action immediately and returns a short status summary.
 pub fn execute_scheduled_action(
     app: &AppHandle,
@@ -247,13 +309,91 @@ pub fn execute_scheduled_action(
 ) -> Result<String, String> {
     match task.action_type.as_str() {
         "scan_watch_folders" => {
+            engine
+                .sequential_mode
+                .store(task.sequential_mode, Ordering::Relaxed);
             engine.is_paused.store(false, Ordering::Relaxed);
             engine.seen_watch_files.write().clear();
-            let count = engine.scan_watch_dirs_once(app, config, data_dir);
+
+            let mut queued = 0usize;
+            if let Some(d_dir) = data_dir {
+                let active_paths: std::collections::HashSet<String> = engine
+                    .jobs
+                    .read()
+                    .iter()
+                    .filter(|j| {
+                        matches!(
+                            j.status,
+                            JobStatus::Pending
+                                | JobStatus::Downloading
+                                | JobStatus::Transcribing
+                                | JobStatus::Rendering
+                        )
+                    })
+                    .filter_map(|j| j.source_json_path.as_ref().map(|s| s.to_lowercase()))
+                    .collect();
+
+                let entries = workspace::list_workspace_jsons(config, d_dir, "all", "CAN_LAM");
+                for entry in entries {
+                    if active_paths.contains(&entry.path.to_lowercase()) {
+                        continue;
+                    }
+                    if let Ok(mut job) = workspace::load_can_lam_job_for_queue(
+                        Path::new(&entry.path),
+                        &entry.version,
+                        config,
+                        d_dir,
+                    ) {
+                        apply_schedule_overrides(&mut job, task, config);
+                        engine.enqueue_job(app, job);
+                        queued += 1;
+                    }
+                }
+            }
+
+            let watch_count = engine.scan_watch_dirs_once(app, config, data_dir);
+            let total = queued + watch_count;
             let msg = format!(
-                "[CRON] Task '{}' scanned watch folders: queued {} job(s)",
-                task.name, count
+                "[CRON] Task '{}' scanned CAN_LAM & watch folders: queued {} job(s)",
+                task.name, total
             );
+            engine.push_log(app, "cron", None, msg.clone());
+            Ok(msg)
+        }
+        "run_json_list" => {
+            if task.json_files.is_empty() {
+                return Err("No JSON files attached to this scheduled task".to_string());
+            }
+            engine
+                .sequential_mode
+                .store(task.sequential_mode, Ordering::Relaxed);
+            engine.is_paused.store(false, Ordering::Relaxed);
+            let mut queued = 0usize;
+            let mut missing = 0usize;
+            for raw_path in &task.json_files {
+                let p = Path::new(raw_path.trim());
+                if !p.is_file() {
+                    missing += 1;
+                    continue;
+                }
+                if let Ok(mut job) = parse_job_json_file(p) {
+                    attach_sibling_bucket_dirs(&mut job, p);
+                    apply_schedule_overrides(&mut job, task, config);
+                    engine.enqueue_job(app, job);
+                    queued += 1;
+                }
+            }
+            let msg = if missing > 0 {
+                format!(
+                    "[CRON] Task '{}' queued {} pre-attached JSON file(s) ({} already moved/missing)",
+                    task.name, queued, missing
+                )
+            } else {
+                format!(
+                    "[CRON] Task '{}' queued {} pre-attached JSON file(s)",
+                    task.name, queued
+                )
+            };
             engine.push_log(app, "cron", None, msg.clone());
             Ok(msg)
         }
@@ -262,6 +402,9 @@ pub fn execute_scheduled_action(
             if !dir.exists() || !dir.is_dir() {
                 return Err(format!("Folder not found: {}", task.target_path));
             }
+            engine
+                .sequential_mode
+                .store(task.sequential_mode, Ordering::Relaxed);
             engine.is_paused.store(false, Ordering::Relaxed);
             let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
                 .map_err(|e| e.to_string())?
@@ -279,19 +422,8 @@ pub fn execute_scheduled_action(
             let mut queued = 0usize;
             for f in files {
                 if let Ok(mut job) = parse_job_json_file(&f) {
-                    if !task.template_override_id.trim().is_empty() {
-                        job.template_id = task.template_override_id.clone();
-                    }
-                    if let Some(parent) = dir.parent() {
-                        let done_dir = parent.join("DA_XONG");
-                        let fail_dir = parent.join("BI_LOI");
-                        if done_dir.exists() {
-                            job.watch_done_dir = Some(done_dir.to_string_lossy().to_string());
-                        }
-                        if fail_dir.exists() {
-                            job.watch_failed_dir = Some(fail_dir.to_string_lossy().to_string());
-                        }
-                    }
+                    attach_sibling_bucket_dirs(&mut job, &f);
+                    apply_schedule_overrides(&mut job, task, config);
                     engine.enqueue_job(app, job);
                     queued += 1;
                 }
@@ -310,11 +442,13 @@ pub fn execute_scheduled_action(
             if !p.exists() || !p.is_file() {
                 return Err(format!("JSON file not found: {}", task.target_path));
             }
+            engine
+                .sequential_mode
+                .store(task.sequential_mode, Ordering::Relaxed);
             engine.is_paused.store(false, Ordering::Relaxed);
             let mut job = parse_job_json_file(p).map_err(|e| e.to_string())?;
-            if !task.template_override_id.trim().is_empty() {
-                job.template_id = task.template_override_id.clone();
-            }
+            attach_sibling_bucket_dirs(&mut job, p);
+            apply_schedule_overrides(&mut job, task, config);
             let name = job.name.clone();
             engine.enqueue_job(app, job);
             let msg = format!("[CRON] Task '{}' queued JSON job '{}'", task.name, name);

@@ -1,9 +1,24 @@
 <!doctype html>
-<html lang="vi" class="dark">
+<html lang="vi" data-theme="dark" class="dark">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>TikTok Studio RS</title>
+    <script>
+      (function () {
+        try {
+          var saved = localStorage.getItem("tiktok-studio-rs-theme");
+          if (saved === "light" || saved === "dark" || saved === "night") {
+            document.documentElement.setAttribute("data-theme", saved);
+            if (saved === "light") {
+              document.documentElement.classList.remove("dark");
+            } else {
+              document.documentElement.classList.add("dark");
+            }
+          }
+        } catch (e) {}
+      })();
+    </script>
   </head>
   <body class="bg-surface-950 text-slate-100 antialiased select-none overflow-hidden">
     <div id="root"></div>

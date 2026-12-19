@@ -5,6 +5,7 @@ import type {
   AppConfig,
   AssetItem,
   AutopilotImportResult,
+  DownloadTaskItem,
   DuplicateCheckResult,
   FontEntry,
   HistoryEntry,
@@ -17,6 +18,9 @@ import type {
   TrackedTikTokChannel,
   UpdateCheckResult,
   VideoTemplate,
+  WorkspaceDirsInfo,
+  WorkspaceJsonEntry,
+  WorkspaceUploadResult,
 } from "./types";
 
 export const api = {
@@ -106,6 +110,43 @@ export const api = {
       downloadUrl,
       expectedSha256: expectedSha256 || null,
     }),
+  // JSON_V1 / JSON_V2 Workspace (CAN_LAM / DA_XONG / BI_LOI)
+  getWorkspaceDirs: () => invoke<WorkspaceDirsInfo>("get_workspace_dirs"),
+  listWorkspaceJsons: (versionFilter: string, bucket: string) =>
+    invoke<WorkspaceJsonEntry[]>("list_workspace_jsons", {
+      versionFilter,
+      bucket,
+    }),
+  uploadJsonsToCanLam: (paths: string[]) =>
+    invoke<WorkspaceUploadResult>("upload_jsons_to_can_lam", { paths }),
+  saveJobToCanLam: (job: RenderJob, enqueueNow: boolean) =>
+    invoke<string>("save_job_to_can_lam", { job, enqueueNow }),
+  enqueueAllCanLam: (versionFilter: string, sequential = false) =>
+    invoke<number>("enqueue_all_can_lam", { versionFilter, sequential }),
+  moveWorkspaceJson: (path: string, targetBucket: string) =>
+    invoke<string>("move_workspace_json", { path, targetBucket }),
+  retryAllFailedJsons: (versionFilter: string, startNow: boolean) =>
+    invoke<number>("retry_all_failed_jsons", { versionFilter, startNow }),
+  deleteWorkspaceJson: (path: string) =>
+    invoke<void>("delete_workspace_json", { path }),
+  // Standalone YouTube Batch Downloader with Rollback Retry
+  ytdlGetTasks: () => invoke<[DownloadTaskItem[], boolean]>("ytdl_get_tasks"),
+  ytdlAddAndStart: (
+    urls: string[],
+    outputDir: string,
+    quality: string,
+    maxRetries?: number
+  ) =>
+    invoke<DownloadTaskItem[]>("ytdl_add_and_start", {
+      urls,
+      outputDir,
+      quality,
+      maxRetries: maxRetries ?? null,
+    }),
+  ytdlRetryFailed: () => invoke<number>("ytdl_retry_failed"),
+  ytdlStop: () => invoke<void>("ytdl_stop"),
+  ytdlRemoveTask: (id: string) => invoke<void>("ytdl_remove_task", { id }),
+  ytdlClearCompleted: () => invoke<void>("ytdl_clear_completed"),
   aiRewriteTitles: (
     titleTop: string,
     titlesBottom: string[],

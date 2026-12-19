@@ -4,20 +4,27 @@ import {
   CalendarClock,
   Cpu,
   Download,
+  FileJson,
   Film,
   FolderKanban,
   Globe,
   Layers,
   ListVideo,
+  Moon,
+  MoonStar,
   Palette,
   RefreshCw,
   Settings,
+  SlidersHorizontal,
   Sparkles,
+  Sun,
   TrendingUp,
+  Youtube,
 } from "lucide-react";
 import { api } from "./api";
 import { AiStudio } from "./components/AiStudio";
 import { AssetLibraryPanel } from "./components/AssetLibraryPanel";
+import { BatchWorkspace } from "./components/BatchWorkspace";
 import { JobEditor } from "./components/JobEditor";
 import { ProcessDock } from "./components/ProcessDock";
 import { QueueMonitor } from "./components/QueueMonitor";
@@ -26,6 +33,7 @@ import { SettingsPanel } from "./components/SettingsPanel";
 import { TemplateStudio } from "./components/TemplateStudio";
 import { TikTokTrackerPanel } from "./components/TikTokTrackerPanel";
 import { UpdateModal } from "./components/UpdateModal";
+import { YouTubeDownloader } from "./components/YouTubeDownloader";
 import { useI18n } from "./i18n";
 import type {
   AppConfig,
@@ -42,7 +50,9 @@ import type {
 } from "./types";
 
 type NavPage =
+  | "batch"
   | "editor"
+  | "ytdl"
   | "templates"
   | "queue"
   | "scheduler"
@@ -51,17 +61,43 @@ type NavPage =
   | "tracker"
   | "settings";
 
+type ThemeMode = "light" | "dark" | "night";
+
+const THEME_STORAGE_KEY = "tiktok-studio-rs-theme";
+
+function normalizeTheme(raw?: string | null): ThemeMode {
+  if (raw === "light" || raw === "dark" || raw === "night") {
+    return raw;
+  }
+  return "dark";
+}
+
+function applyDomTheme(mode: ThemeMode) {
+  const root = document.documentElement;
+  root.setAttribute("data-theme", mode);
+  if (mode === "light") {
+    root.classList.remove("dark");
+  } else {
+    root.classList.add("dark");
+  }
+  try {
+    localStorage.setItem(THEME_STORAGE_KEY, mode);
+  } catch {
+    // Ignore storage write errors
+  }
+}
+
 function makeInitialDraft(): RenderJob {
   return {
     id: crypto.randomUUID(),
-    name: "clip_batch_01",
-    source_format: "v3",
+    name: "clip_01",
+    source_format: "v1",
     source_json_path: null,
     watch_done_dir: null,
     watch_failed_dir: null,
     source_video: "",
     channel_id: null,
-    template_id: "viral_blur",
+    template_id: "v1_classic",
     template_override: null,
     bg_code: null,
     hook_video: null,
@@ -72,9 +108,9 @@ function makeInitialDraft(): RenderJob {
     sub_language: null,
     title_top: "",
     title_bottom: "",
-    legacy_font: "1",
-    legacy_text_color: "1",
-    legacy_bg_color: "2",
+    legacy_font: null,
+    legacy_text_color: null,
+    legacy_bg_color: null,
     cuts: [
       {
         start_sec: 0,
@@ -103,7 +139,14 @@ function makeInitialDraft(): RenderJob {
 
 export default function App() {
   const { locale, setLocale, t } = useI18n();
-  const [page, setPage] = useState<NavPage>("editor");
+  const [page, setPage] = useState<NavPage>("batch");
+  const [theme, setTheme] = useState<ThemeMode>(() => {
+    try {
+      return normalizeTheme(localStorage.getItem(THEME_STORAGE_KEY));
+    } catch {
+      return "dark";
+    }
+  });
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [fonts, setFonts] = useState<FontEntry[]>([]);
   const [toolStatus, setToolStatus] = useState<ToolStatus | null>(null);
@@ -196,6 +239,9 @@ export default function App() {
           api.getSchedules(),
         ]);
         setConfig(cfg);
+        const cfgTheme = normalizeTheme(cfg.theme);
+        setTheme(cfgTheme);
+        applyDomTheme(cfgTheme);
         setFonts(fList);
         setJobs(qList);
         setLogs(lList);
@@ -308,6 +354,51 @@ export default function App() {
   const activeCount = stats?.active_workers ?? 0;
   const pendingCount = stats?.pending_jobs ?? 0;
   const enabledSchedCount = schedules.filter((s) => s.enabled).length;
+  const isPro = Boolean(config.pro_mode);
+
+  const navItems: [NavPage, string, React.ElementType][] = isPro
+    ? [
+        ["batch", t("nav.batch"), FileJson],
+        ["editor", t("nav.editor"), Film],
+        ["ytdl", t("nav.ytdl"), Youtube],
+        ["templates", t("nav.templates"), Palette],
+        ["queue", t("nav.queue"), ListVideo],
+        ["scheduler", t("nav.scheduler"), CalendarClock],
+        ["ai", t("nav.ai"), Sparkles],
+        ["assets", t("nav.assets"), FolderKanban],
+        ["tracker", t("nav.tracker"), TrendingUp],
+        ["settings", t("nav.settings"), Settings],
+      ]
+    : [
+        ["batch", t("nav.batch"), FileJson],
+        ["editor", t("nav.editor"), Film],
+        ["ytdl", t("nav.ytdl"), Youtube],
+        ["scheduler", t("nav.scheduler"), CalendarClock],
+        ["settings", t("nav.settings"), Settings],
+      ];
+
+  const handleToggleProMode = async () => {
+    const nextPro = !isPro;
+    const saved = await api.updateConfig({ ...config, pro_mode: nextPro });
+    setConfig(saved);
+    if (
+      !nextPro &&
+      !["batch", "editor", "ytdl", "scheduler", "settings"].includes(page)
+    ) {
+      setPage("batch");
+    }
+  };
+
+  const handleSetTheme = async (next: ThemeMode) => {
+    setTheme(next);
+    applyDomTheme(next);
+    try {
+      const saved = await api.updateConfig({ ...config, theme: next });
+      setConfig(saved);
+    } catch (err) {
+      notify(String(err), true);
+    }
+  };
 
   return (
     <div className="h-screen w-screen bg-surface-950 text-slate-100 flex overflow-hidden">
@@ -329,19 +420,8 @@ export default function App() {
           </div>
         </div>
 
-        <nav className="p-2.5 space-y-1 flex-1">
-          {(
-            [
-              ["editor", t("nav.editor"), Film],
-              ["templates", t("nav.templates"), Palette],
-              ["queue", t("nav.queue"), ListVideo],
-              ["scheduler", t("nav.scheduler"), CalendarClock],
-              ["ai", t("nav.ai"), Sparkles],
-              ["assets", t("nav.assets"), FolderKanban],
-              ["tracker", t("nav.tracker"), TrendingUp],
-              ["settings", t("nav.settings"), Settings],
-            ] as [NavPage, string, React.ElementType][]
-          ).map(([id, label, Icon]) => (
+        <nav className="p-2.5 space-y-1 flex-1 overflow-y-auto">
+          {navItems.map(([id, label, Icon]) => (
             <button
               key={id}
               type="button"
@@ -356,7 +436,7 @@ export default function App() {
                 <Icon className="w-4 h-4" />
                 {label}
               </span>
-              {id === "queue" && (activeCount > 0 || pendingCount > 0) && (
+              {(id === "batch" || id === "queue") && (activeCount > 0 || pendingCount > 0) && (
                 <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono bg-black/30">
                   {activeCount}/{pendingCount + activeCount}
                 </span>
@@ -370,8 +450,64 @@ export default function App() {
           ))}
         </nav>
 
-        {/* Language Switcher + Live Telemetry Footer */}
+        {/* Simple / Pro Mode Switch + Language + Live Telemetry Footer */}
         <div className="p-3 m-2.5 rounded-xl bg-surface-850 border border-surface-700/70 space-y-2 text-[11px]">
+          <div className="flex items-center justify-between pb-1.5 border-b border-surface-700/70">
+            <span className="flex items-center gap-1.5 text-slate-300">
+              <SlidersHorizontal className="w-3.5 h-3.5 text-accent" />
+              {t("app.proMode")}
+            </span>
+            <button
+              type="button"
+              onClick={handleToggleProMode}
+              className={`px-2 py-0.5 rounded-md text-[10px] font-bold uppercase border transition-colors ${
+                isPro
+                  ? "bg-accent/20 border-accent text-accent"
+                  : "bg-surface-900 border-surface-700 text-slate-400 hover:text-white"
+              }`}
+            >
+              {isPro ? "PRO" : t("app.simpleMode")}
+            </button>
+          </div>
+          <div className="pb-1.5 border-b border-surface-700/70 space-y-1.5">
+            <div className="flex items-center justify-between">
+              <span className="flex items-center gap-1.5 text-slate-400">
+                {theme === "light" ? (
+                  <Sun className="w-3.5 h-3.5 text-amber-400" />
+                ) : theme === "night" ? (
+                  <MoonStar className="w-3.5 h-3.5 text-accent-cyan" />
+                ) : (
+                  <Moon className="w-3.5 h-3.5 text-accent-cyan" />
+                )}
+                {t("app.theme")}
+              </span>
+            </div>
+            <div className="grid grid-cols-3 rounded-md overflow-hidden border border-surface-700">
+              {(
+                [
+                  ["light", t("app.themeLight"), Sun],
+                  ["dark", t("app.themeDark"), Moon],
+                  ["night", t("app.themeNight"), MoonStar],
+                ] as [ThemeMode, string, React.ElementType][]
+              ).map(([mode, label, Icon]) => (
+                <button
+                  key={mode}
+                  type="button"
+                  title={label}
+                  onClick={() => handleSetTheme(mode)}
+                  className={`py-1 text-[10px] font-bold flex items-center justify-center gap-1 transition-colors ${
+                    theme === mode
+                      ? "bg-accent text-white"
+                      : "bg-surface-900 text-slate-400 hover:text-white"
+                  }`}
+                >
+                  <Icon className="w-3 h-3 shrink-0" />
+                  <span className="truncate">{label}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+
           <div className="flex items-center justify-between pb-1.5 border-b border-surface-700/70">
             <span className="flex items-center gap-1.5 text-slate-400">
               <Globe className="w-3.5 h-3.5 text-accent-cyan" />
@@ -467,15 +603,40 @@ export default function App() {
       {/* Main Content Area */}
       <main className="flex-1 flex flex-col overflow-hidden relative">
         <div className="flex-1 p-4 overflow-hidden">
+          {page === "batch" && (
+            <BatchWorkspace
+              config={config}
+              jobs={jobs}
+              paused={paused}
+              onTogglePause={handleTogglePause}
+              onEditJob={(j) => {
+                const hasLegacyStyle = Boolean(
+                  j.legacy_font || j.legacy_text_color || j.legacy_bg_color
+                );
+                const hasSavedTpl = Boolean(config.templates[j.template_id]);
+                setDraft({
+                  ...j,
+                  template_id:
+                    hasLegacyStyle || !hasSavedTpl ? "__from_json__" : j.template_id,
+                });
+                setPage("editor");
+              }}
+              onNotify={notify}
+            />
+          )}
           {page === "editor" && (
             <JobEditor
               config={config}
               fonts={fonts}
               draft={draft}
               setDraft={setDraft}
-              onEnqueued={() => setPage("queue")}
+              onSaveConfig={handleSaveConfig}
+              onEnqueued={() => setPage("batch")}
               onNotify={notify}
             />
+          )}
+          {page === "ytdl" && (
+            <YouTubeDownloader config={config} onNotify={notify} />
           )}
           {page === "templates" && (
             <TemplateStudio
@@ -501,8 +662,10 @@ export default function App() {
           {page === "scheduler" && (
             <SchedulerPanel
               config={config}
+              fonts={fonts}
               schedules={schedules}
               onSchedulesChange={setSchedules}
+              onSaveConfig={handleSaveConfig}
               onNotify={notify}
             />
           )}
@@ -530,6 +693,7 @@ export default function App() {
           {page === "settings" && (
             <SettingsPanel
               config={config}
+              fonts={fonts}
               toolStatus={toolStatus}
               history={history}
               onHistoryChange={setHistory}
@@ -552,7 +716,7 @@ export default function App() {
           maxWorkers={config.hardware.max_workers}
           paused={paused}
           onTogglePause={handleTogglePause}
-          onJumpQueue={() => setPage("queue")}
+          onJumpQueue={() => setPage(isPro ? "queue" : "batch")}
           onJumpScheduler={() => setPage("scheduler")}
         />
 

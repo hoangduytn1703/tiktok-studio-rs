@@ -91,6 +91,7 @@ export interface ChannelPreset {
   default_outro_video: string;
   watermark_text: string;
   default_style: LegacyStyleRef;
+  is_favorite?: boolean;
 }
 
 export interface V1Preset {
@@ -199,9 +200,13 @@ export interface TextLayerConfig {
   box_radius: number;
   box_padding_x: number;
   box_padding_y: number;
+  box_fit_text?: boolean;
+  box_border_width?: number;
+  box_border_color?: string;
 }
 
 export interface SubtitleStyleConfig {
+  enabled?: boolean;
   font_name: string;
   font_size: number;
   primary_color: string;
@@ -237,6 +242,7 @@ export interface VideoTemplate {
   video_box: VideoBoxConfig;
   top_text: TextLayerConfig;
   bottom_text: TextLayerConfig;
+  bottom_same_as_top?: boolean;
   watermark: TextLayerConfig;
   subtitle_style: SubtitleStyleConfig;
   audio: AudioConfig;
@@ -259,6 +265,10 @@ export interface AppConfig {
   schedules: ScheduledTask[];
   monetization: MonetizationSettings;
   notifications: NotificationSettings;
+  workspace_dir: string;
+  pro_mode: boolean;
+  download_max_retries: number;
+  theme?: "light" | "dark" | "night";
 }
 
 export interface ScheduledTask {
@@ -273,12 +283,16 @@ export interface ScheduledTask {
   cron_expr: string;
   action_type:
     | "scan_watch_folders"
+    | "run_json_list"
     | "run_json_folder"
     | "run_json_file"
     | "resume_queue"
     | "pause_queue";
   target_path: string;
+  json_files?: string[];
+  channel_override_id?: string;
   template_override_id: string;
+  sequential_mode?: boolean;
   last_run_at: string | null;
   last_status: string | null;
   run_count: number;
@@ -338,6 +352,9 @@ export interface RenderJob {
   eta_sec: number | null;
   error: string | null;
   output_files: string[];
+  download_retry_count?: number;
+  max_download_retries?: number;
+  deferred_reason?: string | null;
   created_at: string;
   finished_at: string | null;
 }
@@ -506,4 +523,49 @@ export interface UpdateProgressEvent {
   downloaded_bytes: number;
   total_bytes: number;
   percent: number;
+}
+
+export interface WorkspaceDirsInfo {
+  root_dir: string;
+  v1_can_lam: string;
+  v1_da_xong: string;
+  v1_bi_loi: string;
+  v2_can_lam: string;
+  v2_da_xong: string;
+  v2_bi_loi: string;
+}
+
+export interface WorkspaceJsonEntry {
+  filename: string;
+  path: string;
+  version: "v1" | "v2" | string;
+  bucket: "CAN_LAM" | "DA_XONG" | "BI_LOI" | string;
+  title_top: string;
+  source_video: string;
+  cuts_count: number;
+  size_bytes: number;
+  modified_at: string;
+  last_error: string | null;
+}
+
+export interface WorkspaceUploadResult {
+  uploaded_v1: number;
+  uploaded_v2: number;
+  errors: string[];
+  files: WorkspaceJsonEntry[];
+}
+
+export interface DownloadTaskItem {
+  id: string;
+  url: string;
+  title: string;
+  status: "pending" | "downloading" | "deferred" | "completed" | "failed" | "cancelled" | string;
+  progress: number;
+  speed_text: string;
+  output_path: string | null;
+  retry_count: number;
+  max_retries: number;
+  last_error: string | null;
+  quality: string;
+  output_dir: string;
 }

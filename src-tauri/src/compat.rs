@@ -9,12 +9,30 @@ pub struct LegacyV1Json {
     pub url: String,
     #[serde(default)]
     pub title_top: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub font_choice: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_color: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bg_color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_override: Option<VideoTemplate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop_ratio: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed_factor: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_sub: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hook_video: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outro_video: Option<String>,
     #[serde(default)]
     pub cuts: Vec<LegacyV1Cut>,
 }
@@ -46,8 +64,14 @@ pub struct LegacyV2Json {
     pub top_content: String,
     #[serde(default)]
     pub bot_content: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<LegacyStyleRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template_override: Option<VideoTemplate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outro_video: Option<String>,
     #[serde(default)]
     pub auto_sub: bool,
     #[serde(default)]
@@ -165,7 +189,6 @@ pub fn parse_job_json_str(
         if cuts.is_empty() {
             return Err(anyhow!("V2 job contains no valid time segments"));
         }
-        let style = v2.style.unwrap_or_default();
         let template_id = v2.template.unwrap_or_else(|| "tem2".to_string());
         let mut job = RenderJob::default();
         job.name = default_name.to_string();
@@ -173,16 +196,25 @@ pub fn parse_job_json_str(
         job.source_json_path = source_path;
         job.source_video = v2.source_video;
         job.template_id = template_id;
+        job.template_override = v2.template_override;
+        job.channel_id = v2.channel_id.filter(|s| !s.trim().is_empty());
         job.bg_code = v2.bg_code;
         job.hook_video = v2.hook_video.filter(|s| !s.trim().is_empty());
+        job.outro_video = v2.outro_video.filter(|s| !s.trim().is_empty());
         job.crop_ratio = v2.crop_ratio;
         job.speed_factor = v2.speed_factor.unwrap_or(1.0).clamp(0.25, 4.0);
         job.auto_sub = v2.auto_sub;
         job.title_top = v2.top_content;
         job.title_bottom = v2.bot_content;
-        job.legacy_font = Some(style.font);
-        job.legacy_text_color = Some(style.color);
-        job.legacy_bg_color = Some(style.bg);
+        if let Some(style) = v2.style {
+            job.legacy_font = Some(style.font);
+            job.legacy_text_color = Some(style.color);
+            job.legacy_bg_color = Some(style.bg);
+        } else {
+            job.legacy_font = None;
+            job.legacy_text_color = None;
+            job.legacy_bg_color = None;
+        }
         job.cuts = cuts;
         job.concat_cuts = true;
         job.total_parts = 1;
@@ -214,7 +246,22 @@ pub fn parse_job_json_str(
         job.source_format = "v1".into();
         job.source_json_path = source_path;
         job.source_video = v1.url;
-        job.template_id = "v1_classic".into();
+        job.template_id = v1
+            .template_id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "v1_classic".into());
+        job.template_override = v1.template_override;
+        job.channel_id = v1.channel_id.filter(|s| !s.trim().is_empty());
+        job.crop_ratio = v1.crop_ratio;
+        if let Some(spd) = v1.speed_factor {
+            job.speed_factor = spd.clamp(0.25, 4.0);
+        }
+        if let Some(sub) = v1.auto_sub {
+            job.auto_sub = sub;
+        }
+        job.bg_code = v1.bg_code.filter(|s| !s.trim().is_empty());
+        job.hook_video = v1.hook_video.filter(|s| !s.trim().is_empty());
+        job.outro_video = v1.outro_video.filter(|s| !s.trim().is_empty());
         job.title_top = v1.title_top;
         job.legacy_font = v1.font_choice;
         job.legacy_text_color = v1.text_color;
@@ -242,12 +289,46 @@ pub fn parse_job_json_file(path: &Path) -> Result<RenderJob> {
 }
 
 pub fn export_job_to_legacy_v1(job: &RenderJob) -> LegacyV1Json {
+    let is_json_tpl = job.template_id == "__from_json__";
     LegacyV1Json {
         url: job.source_video.clone(),
         title_top: job.title_top.clone(),
-        font_choice: job.legacy_font.clone().or_else(|| Some("1".into())),
-        text_color: job.legacy_text_color.clone().or_else(|| Some("1".into())),
-        bg_color: job.legacy_bg_color.clone().or_else(|| Some("1".into())),
+        font_choice: if is_json_tpl {
+            job.legacy_font.clone().or_else(|| Some("1".into()))
+        } else {
+            job.legacy_font.clone()
+        },
+        text_color: if is_json_tpl {
+            job.legacy_text_color.clone().or_else(|| Some("1".into()))
+        } else {
+            job.legacy_text_color.clone()
+        },
+        bg_color: if is_json_tpl {
+            job.legacy_bg_color.clone().or_else(|| Some("2".into()))
+        } else {
+            job.legacy_bg_color.clone()
+        },
+        template_id: if is_json_tpl {
+            None
+        } else {
+            Some(job.template_id.clone())
+        },
+        template_override: if is_json_tpl {
+            None
+        } else {
+            job.template_override.clone()
+        },
+        channel_id: job.channel_id.clone(),
+        crop_ratio: job.crop_ratio.clone(),
+        speed_factor: if (job.speed_factor - 1.0).abs() > 0.001 {
+            Some(job.speed_factor)
+        } else {
+            None
+        },
+        auto_sub: if job.auto_sub { Some(true) } else { None },
+        bg_code: job.bg_code.clone(),
+        hook_video: job.hook_video.clone(),
+        outro_video: job.outro_video.clone(),
         cuts: job
             .cuts
             .iter()
@@ -265,6 +346,10 @@ pub fn export_job_to_legacy_v1(job: &RenderJob) -> LegacyV1Json {
 }
 
 pub fn export_job_to_legacy_v2(job: &RenderJob) -> LegacyV2Json {
+    let is_json_tpl = job.template_id == "__from_json__";
+    let has_legacy_style = job.legacy_font.is_some()
+        || job.legacy_text_color.is_some()
+        || job.legacy_bg_color.is_some();
     LegacyV2Json {
         version: "v2".into(),
         source_video: job.source_video.clone(),
@@ -272,14 +357,29 @@ pub fn export_job_to_legacy_v2(job: &RenderJob) -> LegacyV2Json {
         hook_video: job.hook_video.clone(),
         bg_code: job.bg_code.clone(),
         speed_factor: Some(job.speed_factor),
-        template: Some(job.template_id.clone()),
+        template: Some(if is_json_tpl {
+            "tem2".to_string()
+        } else {
+            job.template_id.clone()
+        }),
         top_content: job.title_top.clone(),
         bot_content: job.title_bottom.clone(),
-        style: Some(LegacyStyleRef {
-            font: job.legacy_font.clone().unwrap_or_else(|| "1".into()),
-            color: job.legacy_text_color.clone().unwrap_or_else(|| "1".into()),
-            bg: job.legacy_bg_color.clone().unwrap_or_else(|| "1".into()),
-        }),
+        style: if is_json_tpl || has_legacy_style {
+            Some(LegacyStyleRef {
+                font: job.legacy_font.clone().unwrap_or_else(|| "1".into()),
+                color: job.legacy_text_color.clone().unwrap_or_else(|| "1".into()),
+                bg: job.legacy_bg_color.clone().unwrap_or_else(|| "1".into()),
+            })
+        } else {
+            None
+        },
+        template_override: if is_json_tpl {
+            None
+        } else {
+            job.template_override.clone()
+        },
+        channel_id: job.channel_id.clone(),
+        outro_video: job.outro_video.clone(),
         auto_sub: job.auto_sub,
         parts: job
             .cuts
@@ -558,8 +658,20 @@ pub fn resolve_split_screen_video(path_or_dir: &str, config: &AppConfig) -> Opti
 /// Applies legacy V1/V2 style codes ("1".."10") onto a resolved VideoTemplate when no explicit template_override exists.
 pub fn resolve_effective_template(job: &RenderJob, config: &AppConfig) -> VideoTemplate {
     let has_override = job.template_override.is_some();
+    let is_json_template = job.template_id == "__from_json__";
     let mut tpl = if let Some(ref ov) = job.template_override {
         ov.clone()
+    } else if is_json_template {
+        let fallback_id = if job.source_format.eq_ignore_ascii_case("v2") {
+            "tem2"
+        } else {
+            "v1_classic"
+        };
+        config
+            .templates
+            .get(fallback_id)
+            .cloned()
+            .unwrap_or_else(VideoTemplate::v1_classic)
     } else {
         config
             .templates
@@ -590,8 +702,10 @@ pub fn resolve_effective_template(job: &RenderJob, config: &AppConfig) -> VideoT
         }
     }
 
-    // Apply legacy style map for V1 / V2 jobs only when user has not explicitly customized template_override
-    if !has_override && (job.source_format == "v1" || job.source_format == "v2") {
+    // Apply legacy style map for JSON-template / raw V1-V2 jobs only when legacy codes are present
+    if !has_override
+        && (is_json_template || job.source_format == "v1" || job.source_format == "v2")
+    {
         if let Some(ref f_code) = job.legacy_font {
             if let Some(font_file) = config.legacy_style_map.fonts.get(f_code) {
                 tpl.top_text.font_path = font_file.clone();
@@ -611,6 +725,8 @@ pub fn resolve_effective_template(job: &RenderJob, config: &AppConfig) -> VideoT
             }
         }
     }
+
+    tpl.sync_bottom_from_top();
 
     // If bg_code resolves to a valid asset, switch background mode automatically
     if let Some(ref code) = job.bg_code {

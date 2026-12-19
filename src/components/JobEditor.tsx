@@ -2,18 +2,23 @@ import React, { useEffect, useMemo, useState } from "react";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import {
   AlertTriangle,
+  ArrowLeft,
+  Check,
   CheckCircle2,
   Download,
   FileJson,
   FolderOpen,
   Palette,
-  Play,
+  Pencil,
   Plus,
   RotateCcw,
+  Save,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
   Upload,
+  X,
 } from "lucide-react";
 import { api, formatSeconds, parseTimeInput } from "../api";
 import { useI18n } from "../i18n";
@@ -27,21 +32,26 @@ import type {
   VideoTemplate,
 } from "../types";
 import { PreviewCanvas } from "./PreviewCanvas";
+import { TemplateStudio } from "./TemplateStudio";
 
 interface JobEditorProps {
   config: AppConfig;
   fonts: FontEntry[];
   draft: RenderJob;
   setDraft: React.Dispatch<React.SetStateAction<RenderJob>>;
+  onSaveConfig: (next: AppConfig) => Promise<void>;
   onEnqueued: () => void;
   onNotify: (msg: string, isError?: boolean) => void;
 }
+
+const JSON_TEMPLATE_ID = "__from_json__";
 
 export const JobEditor: React.FC<JobEditorProps> = ({
   config,
   fonts,
   draft,
   setDraft,
+  onSaveConfig,
   onEnqueued,
   onNotify,
 }) => {
@@ -54,6 +64,25 @@ export const JobEditor: React.FC<JobEditorProps> = ({
   const [rewriteLang, setRewriteLang] = useState("Vietnamese");
   const [bgResolved, setBgResolved] = useState<string | null>(null);
   const [dupStatus, setDupStatus] = useState<DuplicateCheckResult | null>(null);
+  const [renamingTpl, setRenamingTpl] = useState(false);
+  const [tplRenameValue, setTplRenameValue] = useState("");
+  const [showTplModal, setShowTplModal] = useState(false);
+  const [savingTpl, setSavingTpl] = useState(false);
+  const [jsonOrigin, setJsonOrigin] = useState<{
+    legacy_font: string | null;
+    legacy_text_color: string | null;
+    legacy_bg_color: string | null;
+  } | null>(null);
+
+  useEffect(() => {
+    if (draft.template_id === JSON_TEMPLATE_ID) {
+      setJsonOrigin({
+        legacy_font: draft.legacy_font,
+        legacy_text_color: draft.legacy_text_color,
+        legacy_bg_color: draft.legacy_bg_color,
+      });
+    }
+  }, [draft.id, draft.source_json_path, draft.template_id]);
 
   useEffect(() => {
     if (!config.monetization?.duplicate_guard_enabled || !draft.source_video.trim()) {
@@ -69,12 +98,19 @@ export const JobEditor: React.FC<JobEditorProps> = ({
     return () => clearTimeout(timer);
   }, [draft.source_video, draft.channel_id, config.monetization?.duplicate_guard_enabled]);
 
+  const isJsonTemplate = draft.template_id === JSON_TEMPLATE_ID;
+
   const effectiveTemplate: VideoTemplate = useMemo(() => {
     const hasOverride = Boolean(draft.template_override);
+    const jsonFallbackId =
+      draft.source_format === "v2" ? "tem2" : "v1_classic";
     const base = structuredClone(
       draft.template_override ||
-        config.templates[draft.template_id] ||
-        Object.values(config.templates)[0]
+        (isJsonTemplate
+          ? config.templates[jsonFallbackId] ||
+            Object.values(config.templates)[0]
+          : config.templates[draft.template_id] ||
+            Object.values(config.templates)[0])
     );
     if (draft.crop_ratio) {
       base.video_box.crop_ratio = draft.crop_ratio;
@@ -86,7 +122,8 @@ export const JobEditor: React.FC<JobEditorProps> = ({
         base.watermark.text = ch.watermark_text;
       }
     }
-    if (!hasOverride && (draft.source_format === "v1" || draft.source_format === "v2")) {
+    // Apply legacy 1-10 codes ONLY when using read-only Template from JSON
+    if (!hasOverride && isJsonTemplate) {
       if (draft.legacy_font && config.legacy_style_map.fonts[draft.legacy_font]) {
         const f = config.legacy_style_map.fonts[draft.legacy_font];
         base.top_text.font_path = f;
@@ -109,15 +146,38 @@ export const JobEditor: React.FC<JobEditorProps> = ({
         base.bottom_text.box_color = bg;
       }
     }
+    if (base.bottom_same_as_top) {
+      const { enabled, text, x_pct, y_pct } = base.bottom_text;
+      base.bottom_text = {
+        ...structuredClone(base.top_text),
+        enabled,
+        text,
+        x_pct,
+        y_pct,
+      };
+    }
     return base;
-  }, [draft, config]);
+  }, [draft, config, isJsonTemplate]);
 
   const patchInlineTextStyle = (
     layerKey: "top_text" | "bottom_text",
     patch: Partial<TextLayerConfig>
   ) => {
+    if (isJsonTemplate) return;
     const nextTpl = structuredClone(effectiveTemplate);
     nextTpl[layerKey] = { ...nextTpl[layerKey], ...patch };
+    if (layerKey === "bottom_text" && nextTpl.bottom_same_as_top) {
+      nextTpl.bottom_same_as_top = false;
+    } else if (layerKey === "top_text" && nextTpl.bottom_same_as_top) {
+      const { enabled, text, x_pct, y_pct } = nextTpl.bottom_text;
+      nextTpl.bottom_text = {
+        ...structuredClone(nextTpl.top_text),
+        enabled,
+        text,
+        x_pct,
+        y_pct,
+      };
+    }
     setDraft((d) => ({ ...d, template_override: nextTpl }));
   };
 
@@ -132,7 +192,7 @@ export const JobEditor: React.FC<JobEditorProps> = ({
       channel_id: channelId,
       template_id: config.templates[ch.default_template]
         ? ch.default_template
-        : d.template_id,
+        : Object.keys(config.templates)[0] || "v1_classic",
       template_override: null,
       crop_ratio: ch.default_crop || d.crop_ratio,
       bg_code:
@@ -142,24 +202,43 @@ export const JobEditor: React.FC<JobEditorProps> = ({
       auto_sub: ch.default_auto_sub,
       hook_video: ch.default_hook_video || null,
       outro_video: ch.default_outro_video || null,
-      legacy_font: ch.default_style.font,
-      legacy_text_color: ch.default_style.color,
-      legacy_bg_color: ch.default_style.bg,
+      legacy_font: null,
+      legacy_text_color: null,
+      legacy_bg_color: null,
     }));
   };
 
   const applyV1Preset = (presetId: string) => {
     const p = config.v1_presets[presetId];
     if (!p) return;
+    const targetTplId = config.templates[p.template] ? p.template : "v1_classic";
+    const baseTpl = structuredClone(
+      config.templates[targetTplId] || Object.values(config.templates)[0]
+    );
+    const font = config.legacy_style_map.fonts[p.font];
+    const color = config.legacy_style_map.text_colors[p.color];
+    const bg = config.legacy_style_map.bg_colors[p.bg];
+    if (font) {
+      baseTpl.top_text.font_path = font;
+      baseTpl.bottom_text.font_path = font;
+    }
+    if (color) {
+      baseTpl.top_text.text_color = color;
+      baseTpl.bottom_text.text_color = color;
+    }
+    if (bg) {
+      baseTpl.top_text.box_color = bg;
+      baseTpl.bottom_text.box_color = bg;
+    }
     setDraft((d) => ({
       ...d,
       source_format: "v1",
       concat_cuts: false,
-      template_id: config.templates[p.template] ? p.template : "v1_classic",
-      template_override: null,
-      legacy_font: p.font,
-      legacy_text_color: p.color,
-      legacy_bg_color: p.bg,
+      template_id: targetTplId,
+      template_override: baseTpl,
+      legacy_font: null,
+      legacy_text_color: null,
+      legacy_bg_color: null,
     }));
   };
 
@@ -204,7 +283,11 @@ export const JobEditor: React.FC<JobEditorProps> = ({
     try {
       const jobs = await api.importJobFiles([selected], false);
       if (jobs.length > 0) {
-        setDraft(jobs[0]);
+        setDraft({
+          ...jobs[0],
+          template_id: JSON_TEMPLATE_ID,
+          template_override: null,
+        });
         setActiveCutIdx(0);
         onNotify(
           `${t("editor.msgLoadedJob")} ${jobs[0].source_format.toUpperCase()}: ${jobs[0].name}`
@@ -306,7 +389,7 @@ export const JobEditor: React.FC<JobEditorProps> = ({
     }
   };
 
-  const handleEnqueue = async () => {
+  const handleSaveToCanLam = async () => {
     if (!draft.source_video.trim()) {
       onNotify(t("editor.msgNeedSource"), true);
       return;
@@ -316,19 +399,21 @@ export const JobEditor: React.FC<JobEditorProps> = ({
       return;
     }
     try {
-      const jobToQueue: RenderJob = {
+      const jobToSave: RenderJob = {
         ...draft,
         id: crypto.randomUUID(),
         name: draft.name.trim() || `job_${Date.now()}`,
         created_at: new Date().toISOString(),
       };
-      await api.enqueueJob(jobToQueue);
-      onNotify(`${t("editor.msgQueued")}: "${jobToQueue.name}"`);
+      const savedPath = await api.saveJobToCanLam(jobToSave, false);
+      onNotify(`${t("editor.msgSavedCanLam")}: ${savedPath}`);
       onEnqueued();
     } catch (err) {
       onNotify(`${t("editor.msgQueueFailed")}: ${String(err)}`, true);
     }
   };
+
+  const isPro = Boolean(config.pro_mode);
 
   const previewBottomText =
     draft.cuts[activeCutIdx]?.title_bottom ||
@@ -343,7 +428,16 @@ export const JobEditor: React.FC<JobEditorProps> = ({
         {/* Top Action Bar */}
         <div className="studio-card flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
-            {(["v1", "v2", "v3"] as const).map((fmt) => (
+            <button
+              type="button"
+              onClick={onEnqueued}
+              className="studio-btn-ghost px-2.5 py-1"
+              title={t("editor.backToBatch")}
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              {t("editor.backToBatch")}
+            </button>
+            {(isPro ? (["v1", "v2", "v3"] as const) : (["v1", "v2"] as const)).map((fmt) => (
               <button
                 key={fmt}
                 type="button"
@@ -389,9 +483,13 @@ export const JobEditor: React.FC<JobEditorProps> = ({
               <Download className="w-3.5 h-3.5" />
               {t("editor.exportPrefix")} {draft.source_format.toUpperCase()}
             </button>
-            <button type="button" onClick={handleEnqueue} className="studio-btn-primary">
-              <Play className="w-3.5 h-3.5 fill-current" />
-              {t("editor.queueRender")}
+            <button
+              type="button"
+              onClick={handleSaveToCanLam}
+              className="studio-btn-primary"
+            >
+              <Save className="w-3.5 h-3.5" />
+              {t("editor.saveToCanLam")}
             </button>
           </div>
         </div>
@@ -420,34 +518,183 @@ export const JobEditor: React.FC<JobEditorProps> = ({
                 onChange={(e) => applyChannelPreset(e.target.value)}
               >
                 <option value="">{t("editor.customNone")}</option>
-                {Object.entries(config.channels).map(([id, ch]) => (
-                  <option key={id} value={id}>
-                    {id} ({ch.channel_name})
-                  </option>
-                ))}
+                {Object.entries(config.channels)
+                  .sort(([idA, a], [idB, b]) => {
+                    const favDiff =
+                      Number(Boolean(b.is_favorite)) - Number(Boolean(a.is_favorite));
+                    if (favDiff !== 0) return favDiff;
+                    return idA.localeCompare(idB);
+                  })
+                  .map(([id, ch]) => (
+                    <option key={id} value={id}>
+                      {ch.is_favorite ? "[*] " : ""}
+                      {id} ({ch.channel_name})
+                    </option>
+                  ))}
               </select>
             </div>
             <div>
-              <label className="text-[11px] font-medium text-slate-400 mb-1 block">
-                {t("editor.visualTemplate")}
-              </label>
-              <select
-                className="studio-select"
-                value={draft.template_id}
-                onChange={(e) =>
-                  setDraft((d) => ({
-                    ...d,
-                    template_id: e.target.value,
-                    template_override: null,
-                  }))
-                }
-              >
-                {Object.values(config.templates).map((tpl) => (
-                  <option key={tpl.id} value={tpl.id}>
-                    {tpl.name} ({tpl.id})
-                  </option>
-                ))}
-              </select>
+              <div className="flex items-center justify-between mb-1">
+                <label className="text-[11px] font-medium text-slate-400 block">
+                  {t("editor.visualTemplate")}
+                </label>
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    disabled={isJsonTemplate}
+                    onClick={() => {
+                      const cur = config.templates[draft.template_id];
+                      if (!cur) return;
+                      setTplRenameValue(cur.name);
+                      setRenamingTpl(true);
+                    }}
+                    className={`px-1.5 py-0.5 rounded text-[10px] flex items-center gap-1 transition-colors ${
+                      isJsonTemplate
+                        ? "text-slate-600 cursor-not-allowed opacity-50"
+                        : "text-slate-300 hover:text-accent-cyan hover:bg-surface-800"
+                    }`}
+                    title={
+                      isJsonTemplate
+                        ? t("editor.jsonTemplateDisabledTip")
+                        : t("editor.renameTemplate")
+                    }
+                  >
+                    <Pencil className="w-2.5 h-2.5" />
+                    {t("editor.renameShort")}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isJsonTemplate}
+                    onClick={() => setShowTplModal(true)}
+                    className={`px-1.5 py-0.5 rounded text-[10px] border flex items-center gap-1 transition-colors ${
+                      isJsonTemplate
+                        ? "text-slate-600 bg-surface-900 border-surface-700 cursor-not-allowed opacity-50"
+                        : "text-accent-cyan bg-accent-cyan/10 hover:bg-accent-cyan/20 border-accent-cyan/30"
+                    }`}
+                    title={
+                      isJsonTemplate
+                        ? t("editor.jsonTemplateDisabledTip")
+                        : t("editor.editTemplate")
+                    }
+                  >
+                    <SlidersHorizontal className="w-2.5 h-2.5" />
+                    {t("editor.editShort")}
+                  </button>
+                </div>
+              </div>
+              {renamingTpl && !isJsonTemplate ? (
+                <div className="flex items-center gap-1">
+                  <input
+                    autoFocus
+                    className="studio-input text-xs flex-1"
+                    value={tplRenameValue}
+                    onChange={(e) => setTplRenameValue(e.target.value)}
+                    onKeyDown={async (e) => {
+                      if (e.key === "Escape") {
+                        setRenamingTpl(false);
+                      } else if (e.key === "Enter") {
+                        const trimmed = tplRenameValue.trim();
+                        const cur = config.templates[draft.template_id];
+                        if (!trimmed || !cur) return;
+                        setSavingTpl(true);
+                        try {
+                          await onSaveConfig({
+                            ...config,
+                            templates: {
+                              ...config.templates,
+                              [cur.id]: { ...cur, name: trimmed },
+                            },
+                          });
+                          setRenamingTpl(false);
+                          onNotify(`${t("editor.templateRenamed")}: ${trimmed}`);
+                        } catch (err) {
+                          onNotify(String(err), true);
+                        } finally {
+                          setSavingTpl(false);
+                        }
+                      }
+                    }}
+                    placeholder={t("templates.templateName")}
+                  />
+                  <button
+                    type="button"
+                    disabled={savingTpl}
+                    onClick={async () => {
+                      const trimmed = tplRenameValue.trim();
+                      const cur = config.templates[draft.template_id];
+                      if (!trimmed || !cur) return;
+                      setSavingTpl(true);
+                      try {
+                        await onSaveConfig({
+                          ...config,
+                          templates: {
+                            ...config.templates,
+                            [cur.id]: { ...cur, name: trimmed },
+                          },
+                        });
+                        setRenamingTpl(false);
+                        onNotify(`${t("editor.templateRenamed")}: ${trimmed}`);
+                      } catch (err) {
+                        onNotify(String(err), true);
+                      } finally {
+                        setSavingTpl(false);
+                      }
+                    }}
+                    className="studio-btn-cyan px-2 py-1.5"
+                    title={t("settings.saveChanges")}
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRenamingTpl(false)}
+                    className="studio-btn-ghost px-2 py-1.5"
+                    title={t("tracker.cancel")}
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ) : (
+                <select
+                  className="studio-select"
+                  value={draft.template_id}
+                  onChange={(e) => {
+                    const nextId = e.target.value;
+                    if (nextId === JSON_TEMPLATE_ID) {
+                      setDraft((d) => ({
+                        ...d,
+                        template_id: JSON_TEMPLATE_ID,
+                        template_override: null,
+                        legacy_font: jsonOrigin?.legacy_font ?? d.legacy_font,
+                        legacy_text_color:
+                          jsonOrigin?.legacy_text_color ?? d.legacy_text_color,
+                        legacy_bg_color:
+                          jsonOrigin?.legacy_bg_color ?? d.legacy_bg_color,
+                      }));
+                    } else {
+                      setDraft((d) => ({
+                        ...d,
+                        template_id: nextId,
+                        template_override: null,
+                        legacy_font: null,
+                        legacy_text_color: null,
+                        legacy_bg_color: null,
+                      }));
+                    }
+                  }}
+                >
+                  {(isJsonTemplate || Boolean(draft.source_json_path)) && (
+                    <option value={JSON_TEMPLATE_ID}>
+                      {t("editor.templateFromJson")}
+                    </option>
+                  )}
+                  {Object.values(config.templates).map((tpl) => (
+                    <option key={tpl.id} value={tpl.id}>
+                      {tpl.name} ({tpl.id})
+                    </option>
+                  ))}
+                </select>
+              )}
             </div>
           </div>
 
@@ -496,7 +743,7 @@ export const JobEditor: React.FC<JobEditorProps> = ({
               )}
           </div>
 
-          <div className="grid grid-cols-2 md:grid-cols-5 gap-3 pt-1">
+          <div className={`grid grid-cols-2 ${isPro ? "md:grid-cols-5" : "md:grid-cols-4"} gap-3 pt-1`}>
             <div>
               <label className="text-[11px] font-medium text-slate-400 mb-1 block">
                 {t("editor.cropRatio")}
@@ -521,20 +768,33 @@ export const JobEditor: React.FC<JobEditorProps> = ({
               <label className="text-[11px] font-medium text-slate-400 mb-1 block">
                 {t("editor.speed")} ({draft.speed_factor.toFixed(2)}x)
               </label>
-              <input
-                type="number"
-                step="0.05"
-                min="0.5"
-                max="3.0"
-                className="studio-input"
-                value={draft.speed_factor}
+              <select
+                className="studio-select"
+                value={String(draft.speed_factor)}
                 onChange={(e) =>
                   setDraft((d) => ({
                     ...d,
                     speed_factor: parseFloat(e.target.value) || 1.0,
                   }))
                 }
-              />
+              >
+                {![0.75, 0.85, 0.9, 1.0, 1.05, 1.1, 1.15, 1.2, 1.25, 1.3, 1.4, 1.5, 1.75, 2.0].some(
+                  (s) => Math.abs(s - draft.speed_factor) < 0.001
+                ) && (
+                  <option value={String(draft.speed_factor)}>
+                    {draft.speed_factor}x
+                  </option>
+                )}
+                {[0.75, 0.85, 0.9, 1.0, 1.05, 1.1, 1.15, 1.2, 1.25, 1.3, 1.4, 1.5, 1.75, 2.0].map(
+                  (spd) => (
+                    <option key={spd} value={String(spd)}>
+                      {spd === 1.0
+                        ? `1.0x (${t("settings.speedNormal")})`
+                        : `${spd}x`}
+                    </option>
+                  )
+                )}
+              </select>
             </div>
 
             <div>
@@ -580,78 +840,82 @@ export const JobEditor: React.FC<JobEditorProps> = ({
               </div>
             </div>
 
-            <div>
-              <label className="text-[11px] font-medium text-slate-400 mb-1 block">
-                {t("editor.outroVideo")}
-              </label>
-              <div className="flex gap-1">
-                <input
-                  className="studio-input"
-                  value={draft.outro_video || ""}
-                  onChange={(e) =>
-                    setDraft((d) => ({
-                      ...d,
-                      outro_video: e.target.value || null,
-                    }))
-                  }
-                  placeholder={t("editor.optional")}
-                />
-                <button
-                  type="button"
-                  onClick={() => pickVideoFile("outro")}
-                  className="studio-btn-ghost px-2"
-                >
-                  <FolderOpen className="w-3.5 h-3.5" />
-                </button>
+            {isPro && (
+              <div>
+                <label className="text-[11px] font-medium text-slate-400 mb-1 block">
+                  {t("editor.outroVideo")}
+                </label>
+                <div className="flex gap-1">
+                  <input
+                    className="studio-input"
+                    value={draft.outro_video || ""}
+                    onChange={(e) =>
+                      setDraft((d) => ({
+                        ...d,
+                        outro_video: e.target.value || null,
+                      }))
+                    }
+                    placeholder={t("editor.optional")}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => pickVideoFile("outro")}
+                    className="studio-btn-ghost px-2"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5" />
+                  </button>
+                </div>
               </div>
-            </div>
+            )}
           </div>
 
-          {/* Quick Optional Protection & Retention Toggles */}
-          <div className="flex flex-wrap items-center gap-3 px-2.5 py-1.5 rounded-lg bg-surface-900/70 border border-surface-700/60 text-[11px]">
-            <span className="text-slate-400 font-medium">
-              {t("editor.quickRetentionStrip")}
-            </span>
-            <label className="flex items-center gap-1.5 text-emerald-300 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={Boolean(effectiveTemplate.video_box.uniqueify_enabled)}
-                onChange={(e) =>
-                  patchQuickTemplate((tpl) => {
-                    tpl.video_box.uniqueify_enabled = e.target.checked;
-                  })
-                }
-                className="accent-emerald-500"
-              />
-              {t("editor.quickUniqueify")}
-            </label>
-            <label className="flex items-center gap-1.5 text-rose-300 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={Boolean(effectiveTemplate.retention?.progress_bar_enabled)}
-                onChange={(e) =>
-                  patchQuickTemplate((tpl) => {
-                    tpl.retention.progress_bar_enabled = e.target.checked;
-                  })
-                }
-                className="accent-accent"
-              />
-              {t("editor.quickProgressBar")}
-            </label>
-            <label className="flex items-center gap-1.5 text-accent-cyan cursor-pointer">
-              <input
-                type="checkbox"
-                checked={Boolean(effectiveTemplate.retention?.split_screen_enabled)}
-                onChange={(e) =>
-                  patchQuickTemplate((tpl) => {
-                    tpl.retention.split_screen_enabled = e.target.checked;
-                  })
-                }
-                className="accent-accent-cyan"
-              />
-              {t("editor.quickSplitScreen")}
-            </label>
-          </div>
+          {/* Quick Optional Protection & Retention Toggles (Pro mode only) */}
+          {isPro && (
+            <div className="flex flex-wrap items-center gap-3 px-2.5 py-1.5 rounded-lg bg-surface-900/70 border border-surface-700/60 text-[11px]">
+              <span className="text-slate-400 font-medium">
+                {t("editor.quickRetentionStrip")}
+              </span>
+              <label className="flex items-center gap-1.5 text-emerald-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean(effectiveTemplate.video_box.uniqueify_enabled)}
+                  onChange={(e) =>
+                    patchQuickTemplate((tpl) => {
+                      tpl.video_box.uniqueify_enabled = e.target.checked;
+                    })
+                  }
+                  className="accent-emerald-500"
+                />
+                {t("editor.quickUniqueify")}
+              </label>
+              <label className="flex items-center gap-1.5 text-rose-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean(effectiveTemplate.retention?.progress_bar_enabled)}
+                  onChange={(e) =>
+                    patchQuickTemplate((tpl) => {
+                      tpl.retention.progress_bar_enabled = e.target.checked;
+                    })
+                  }
+                  className="accent-accent"
+                />
+                {t("editor.quickProgressBar")}
+              </label>
+              <label className="flex items-center gap-1.5 text-accent-cyan cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean(effectiveTemplate.retention?.split_screen_enabled)}
+                  onChange={(e) =>
+                    patchQuickTemplate((tpl) => {
+                      tpl.retention.split_screen_enabled = e.target.checked;
+                    })
+                  }
+                  className="accent-accent-cyan"
+                />
+                {t("editor.quickSplitScreen")}
+              </label>
+            </div>
+          )}
 
           <div className="flex flex-wrap items-center gap-4 pt-1 border-t border-surface-700/70">
             <label className="flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
@@ -695,79 +959,49 @@ export const JobEditor: React.FC<JobEditorProps> = ({
             )}
           </div>
 
-          {(draft.source_format === "v1" || draft.source_format === "v2") && (
-            <div className="grid grid-cols-3 gap-3 bg-surface-900/70 rounded-lg p-2.5 border border-surface-700/60">
-              <div>
-                <label className="text-[10px] text-slate-400 block mb-1">
-                  {t("editor.legacyFont")}
-                </label>
-                <select
-                  className="studio-select text-xs"
-                  value={draft.legacy_font || "1"}
-                  onChange={(e) =>
+          {isJsonTemplate && (
+            <div className="rounded-lg p-2.5 bg-amber-950/30 border border-amber-500/40 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-amber-200">
+                <span>{t("editor.jsonTemplateLockedHint")}</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const fallbackId =
+                      draft.source_format === "v2" && config.templates["tem2"]
+                        ? "tem2"
+                        : Object.keys(config.templates)[0] || "v1_classic";
                     setDraft((d) => ({
                       ...d,
-                      legacy_font: e.target.value,
+                      template_id: fallbackId,
                       template_override: null,
-                    }))
-                  }
+                      legacy_font: null,
+                      legacy_text_color: null,
+                      legacy_bg_color: null,
+                    }));
+                  }}
+                  className="studio-btn-cyan text-[11px] py-1 px-2.5 shrink-0"
                 >
-                  {Object.entries(config.legacy_style_map.fonts)
-                    .sort((a, b) => Number(a[0]) - Number(b[0]))
-                    .map(([k, v]) => (
-                      <option key={k} value={k}>
-                        #{k} - {v}
-                      </option>
-                    ))}
-                </select>
+                  {t("editor.switchToSavedTemplateBtn")}
+                </button>
               </div>
-              <div>
-                <label className="text-[10px] text-slate-400 block mb-1">
-                  {t("editor.legacyTextColor")}
-                </label>
-                <select
-                  className="studio-select text-xs"
-                  value={draft.legacy_text_color || "1"}
-                  onChange={(e) =>
-                    setDraft((d) => ({
-                      ...d,
-                      legacy_text_color: e.target.value,
-                      template_override: null,
-                    }))
-                  }
-                >
-                  {Object.entries(config.legacy_style_map.text_colors)
-                    .sort((a, b) => Number(a[0]) - Number(b[0]))
-                    .map(([k, v]) => (
-                      <option key={k} value={k}>
-                        #{k} - {v}
-                      </option>
-                    ))}
-                </select>
-              </div>
-              <div>
-                <label className="text-[10px] text-slate-400 block mb-1">
-                  {t("editor.legacyBgColor")}
-                </label>
-                <select
-                  className="studio-select text-xs"
-                  value={draft.legacy_bg_color || "1"}
-                  onChange={(e) =>
-                    setDraft((d) => ({
-                      ...d,
-                      legacy_bg_color: e.target.value,
-                      template_override: null,
-                    }))
-                  }
-                >
-                  {Object.entries(config.legacy_style_map.bg_colors)
-                    .sort((a, b) => Number(a[0]) - Number(b[0]))
-                    .map(([k, v]) => (
-                      <option key={k} value={k}>
-                        #{k} - {v}
-                      </option>
-                    ))}
-                </select>
+              <div className="grid grid-cols-3 gap-2 text-[10px] font-mono text-slate-300 opacity-80">
+                <div className="px-2 py-1 rounded bg-surface-900 border border-surface-700 truncate">
+                  {t("editor.legacyFont")}: #{draft.legacy_font || "1"} (
+                  {config.legacy_style_map.fonts[draft.legacy_font || "1"] || "-"})
+                </div>
+                <div className="px-2 py-1 rounded bg-surface-900 border border-surface-700 truncate">
+                  {t("editor.legacyTextColor")}: #{draft.legacy_text_color || "1"} (
+                  {config.legacy_style_map.text_colors[
+                    draft.legacy_text_color || "1"
+                  ] || "-"}
+                  )
+                </div>
+                <div className="px-2 py-1 rounded bg-surface-900 border border-surface-700 truncate">
+                  {t("editor.legacyBgColor")}: #{draft.legacy_bg_color || "1"} (
+                  {config.legacy_style_map.bg_colors[draft.legacy_bg_color || "1"] ||
+                    "-"}
+                  )
+                </div>
               </div>
             </div>
           )}
@@ -779,27 +1013,29 @@ export const JobEditor: React.FC<JobEditorProps> = ({
             <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
               {t("editor.headlinesSection")}
             </h3>
-            <div className="flex items-center gap-2">
-              <select
-                className="studio-select w-36 py-1 text-xs"
-                value={rewriteLang}
-                onChange={(e) => setRewriteLang(e.target.value)}
-              >
-                <option value="Vietnamese">{t("editor.langVi")}</option>
-                <option value="English">{t("editor.langEn")}</option>
-                <option value="Spanish">{t("editor.langEs")}</option>
-                <option value="French">{t("editor.langFr")}</option>
-              </select>
-              <button
-                type="button"
-                onClick={handleAiRewrite}
-                disabled={rewriting}
-                className="studio-btn-cyan"
-              >
-                <Sparkles className="w-3.5 h-3.5" />
-                {rewriting ? t("editor.aiRewriting") : t("editor.aiRewrite")}
-              </button>
-            </div>
+            {isPro && (
+              <div className="flex items-center gap-2">
+                <select
+                  className="studio-select w-36 py-1 text-xs"
+                  value={rewriteLang}
+                  onChange={(e) => setRewriteLang(e.target.value)}
+                >
+                  <option value="Vietnamese">{t("editor.langVi")}</option>
+                  <option value="English">{t("editor.langEn")}</option>
+                  <option value="Spanish">{t("editor.langEs")}</option>
+                  <option value="French">{t("editor.langFr")}</option>
+                </select>
+                <button
+                  type="button"
+                  onClick={handleAiRewrite}
+                  disabled={rewriting}
+                  className="studio-btn-cyan"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  {rewriting ? t("editor.aiRewriting") : t("editor.aiRewrite")}
+                </button>
+              </div>
+            )}
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -831,8 +1067,12 @@ export const JobEditor: React.FC<JobEditorProps> = ({
             </div>
           </div>
 
-          {/* Direct Inline Style Controls for Top & Bottom Banners */}
-          <div className="rounded-xl bg-surface-900/90 border border-surface-700/80 p-3 space-y-3">
+          {/* Direct Inline Style Controls for Top & Bottom Banners (Locked when Template from JSON) */}
+          <div
+            className={`rounded-xl bg-surface-900/90 border border-surface-700/80 p-3 space-y-3 ${
+              isJsonTemplate ? "opacity-50 pointer-events-none select-none" : ""
+            }`}
+          >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-1.5">
                 <Palette className="w-3.5 h-3.5 text-accent-cyan" />
@@ -1105,7 +1345,11 @@ export const JobEditor: React.FC<JobEditorProps> = ({
               <div
                 key={idx}
                 onClick={() => setActiveCutIdx(idx)}
-                className={`grid grid-cols-[26px_78px_78px_72px_1fr_48px_56px_30px] items-center gap-1.5 p-2 rounded-lg border transition-colors ${
+                className={`grid ${
+                  isPro
+                    ? "grid-cols-[26px_78px_78px_72px_1fr_48px_56px_30px]"
+                    : "grid-cols-[26px_80px_80px_1fr_48px_56px_30px]"
+                } items-center gap-1.5 p-2 rounded-lg border transition-colors ${
                   activeCutIdx === idx
                     ? "bg-surface-800 border-accent-cyan/50"
                     : "bg-surface-900/70 border-surface-700/70 hover:border-surface-600"
@@ -1132,20 +1376,22 @@ export const JobEditor: React.FC<JobEditorProps> = ({
                   }
                   placeholder="01:00"
                 />
-                <span
-                  title={`${realSec.toFixed(1)}s`}
-                  className={`px-1.5 py-1 rounded text-[10px] font-mono text-center border ${
-                    !config.monetization?.crp_guard_enabled
-                      ? "bg-surface-900 text-slate-400 border-surface-700"
-                      : crpIdeal
-                      ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/40"
-                      : crpPass
-                      ? "bg-sky-500/15 text-sky-300 border-sky-500/40"
-                      : "bg-amber-500/15 text-amber-300 border-amber-500/40"
-                  }`}
-                >
-                  {realSec.toFixed(0)}s {crpPass ? "CRP" : "<60s"}
-                </span>
+                {isPro && (
+                  <span
+                    title={`${realSec.toFixed(1)}s`}
+                    className={`px-1.5 py-1 rounded text-[10px] font-mono text-center border ${
+                      !config.monetization?.crp_guard_enabled
+                        ? "bg-surface-900 text-slate-400 border-surface-700"
+                        : crpIdeal
+                        ? "bg-emerald-500/15 text-emerald-300 border-emerald-500/40"
+                        : crpPass
+                        ? "bg-sky-500/15 text-sky-300 border-sky-500/40"
+                        : "bg-amber-500/15 text-amber-300 border-amber-500/40"
+                    }`}
+                  >
+                    {realSec.toFixed(0)}s {crpPass ? "CRP" : "<60s"}
+                  </span>
+                )}
                 <input
                   className="studio-input text-xs px-2 py-1"
                   value={cut.title_bottom}
@@ -1203,21 +1449,107 @@ export const JobEditor: React.FC<JobEditorProps> = ({
           template={effectiveTemplate}
           titleTop={draft.title_top}
           titleBottom={previewBottomText}
-          showSubtitles={draft.auto_sub}
-          onChangeTemplate={(updated) =>
-            setDraft((d) => ({ ...d, template_override: updated }))
+          showSubtitles={
+            draft.auto_sub && effectiveTemplate.subtitle_style.enabled !== false
+          }
+          onChangeTemplate={
+            isJsonTemplate
+              ? undefined
+              : (updated) =>
+                  setDraft((d) => ({ ...d, template_override: updated }))
           }
         />
-        {draft.template_override && (
-          <button
-            type="button"
-            onClick={() => setDraft((d) => ({ ...d, template_override: null }))}
-            className="mt-2 text-[11px] text-amber-400 hover:underline"
-          >
-            {t("editor.resetDrag")}
-          </button>
+        {!isJsonTemplate && draft.template_override && (
+          <div className="mt-2 flex flex-wrap items-center justify-center gap-2">
+            <button
+              type="button"
+              disabled={savingTpl}
+              onClick={async () => {
+                const targetId = draft.template_id;
+                const base = config.templates[targetId];
+                if (!base || !draft.template_override) return;
+                setSavingTpl(true);
+                try {
+                  const merged: VideoTemplate = {
+                    ...structuredClone(draft.template_override),
+                    id: base.id,
+                    name: base.name,
+                  };
+                  await onSaveConfig({
+                    ...config,
+                    templates: {
+                      ...config.templates,
+                      [base.id]: merged,
+                    },
+                  });
+                  setDraft((d) => ({ ...d, template_override: null }));
+                  onNotify(`${t("editor.savedIntoTemplate")}: ${base.name}`);
+                } catch (err) {
+                  onNotify(String(err), true);
+                } finally {
+                  setSavingTpl(false);
+                }
+              }}
+              className="studio-btn-cyan text-[11px] py-1 px-2.5"
+            >
+              <Save className="w-3 h-3" />
+              {t("editor.saveLayoutToTemplate")}
+            </button>
+            <button
+              type="button"
+              onClick={() => setDraft((d) => ({ ...d, template_override: null }))}
+              className="text-[11px] text-amber-400 hover:underline"
+            >
+              {t("editor.resetDrag")}
+            </button>
+          </div>
         )}
       </div>
+
+      {/* Full Visual Template Editor Modal (Rename, Edit, Duplicate, Create) */}
+      {showTplModal && (
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full h-full max-w-[1400px] max-h-[92vh] rounded-2xl bg-surface-950 border border-surface-700 shadow-2xl flex flex-col overflow-hidden">
+            <div className="flex items-center justify-between px-4 py-3 bg-surface-900 border-b border-surface-700 shrink-0">
+              <div className="flex items-center gap-2">
+                <Palette className="w-4 h-4 text-accent-cyan" />
+                <span className="text-sm font-bold text-white">
+                  {t("editor.templateModalTitle")}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowTplModal(false)}
+                className="studio-btn-ghost px-2.5 py-1"
+              >
+                <X className="w-4 h-4" />
+                {t("editor.closeModal")}
+              </button>
+            </div>
+            <div className="flex-1 p-4 overflow-hidden">
+              <TemplateStudio
+                config={config}
+                fonts={fonts}
+                initialTemplateId={draft.template_id}
+                initialSampleTop={draft.title_top}
+                initialSampleBottom={previewBottomText}
+                onSelectTemplateId={(nextId) => {
+                  setDraft((d) => ({
+                    ...d,
+                    template_id: nextId,
+                    template_override: null,
+                    legacy_font: null,
+                    legacy_text_color: null,
+                    legacy_bg_color: null,
+                  }));
+                }}
+                onSaveConfig={onSaveConfig}
+                onNotify={onNotify}
+              />
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

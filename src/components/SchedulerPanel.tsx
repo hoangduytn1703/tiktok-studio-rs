@@ -1,29 +1,43 @@
 import React, { useEffect, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
   CalendarClock,
   CheckCircle2,
   Clock,
+  FileJson,
   FolderOpen,
+  Palette,
   Play,
   Plus,
   Power,
   Save,
+  SlidersHorizontal,
   Trash2,
+  Upload,
+  X,
   Zap,
 } from "lucide-react";
 import { api, formatEtaDuration } from "../api";
 import { useI18n } from "../i18n";
-import type { AppConfig, ScheduledTask } from "../types";
+import type { AppConfig, FontEntry, ScheduledTask } from "../types";
+import { TemplateStudio } from "./TemplateStudio";
 
 interface SchedulerPanelProps {
   config: AppConfig;
+  fonts: FontEntry[];
   schedules: ScheduledTask[];
   onSchedulesChange: (next: ScheduledTask[]) => void;
+  onSaveConfig: (next: AppConfig) => Promise<void>;
   onNotify: (msg: string, isError?: boolean) => void;
 }
 
 const WEEKDAY_NUMS = [1, 2, 3, 4, 5, 6, 7];
+
+function shortFileName(path: string): string {
+  const parts = path.split(/[\\/]/);
+  return parts[parts.length - 1] || path;
+}
 
 function makeNewTask(): ScheduledTask {
   const today = new Date();
@@ -40,7 +54,10 @@ function makeNewTask(): ScheduledTask {
     cron_expr: "0 1 * * *",
     action_type: "scan_watch_folders",
     target_path: "",
+    json_files: [],
+    channel_override_id: "",
     template_override_id: "",
+    sequential_mode: false,
     last_run_at: null,
     last_status: null,
     run_count: 0,
@@ -50,8 +67,10 @@ function makeNewTask(): ScheduledTask {
 
 export const SchedulerPanel: React.FC<SchedulerPanelProps> = ({
   config,
+  fonts,
   schedules,
   onSchedulesChange,
+  onSaveConfig,
   onNotify,
 }) => {
   const { t } = useI18n();
@@ -61,10 +80,24 @@ export const SchedulerPanel: React.FC<SchedulerPanelProps> = ({
   const [cronError, setCronError] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [saving, setSaving] = useState(false);
+  const [canLamCount, setCanLamCount] = useState(0);
+  const [showTplModal, setShowTplModal] = useState(false);
+
+  const refreshCanLamCount = () => {
+    api
+      .listWorkspaceJsons("all", "CAN_LAM")
+      .then((list) => setCanLamCount(list.length))
+      .catch(() => {});
+  };
 
   useEffect(() => {
+    refreshCanLamCount();
+    const unlisten = listen("workspace-updated", () => refreshCanLamCount());
     const timer = setInterval(() => setNowMs(Date.now()), 1000);
-    return () => clearInterval(timer);
+    return () => {
+      clearInterval(timer);
+      unlisten.then((fn) => fn());
+    };
   }, []);
 
   useEffect(() => {
@@ -112,6 +145,13 @@ export const SchedulerPanel: React.FC<SchedulerPanelProps> = ({
       !editing.target_path.trim()
     ) {
       onNotify(t("scheduler.needTarget"), true);
+      return;
+    }
+    if (
+      editing.action_type === "run_json_list" &&
+      (!editing.json_files || editing.json_files.length === 0)
+    ) {
+      onNotify(t("scheduler.needJsonList"), true);
       return;
     }
     if (editing.trigger_type === "cron" && cronError) {
@@ -190,6 +230,39 @@ export const SchedulerPanel: React.FC<SchedulerPanelProps> = ({
     }
   };
 
+  const pickMultipleJsonsForTask = async () => {
+    const picked = await open({
+      multiple: true,
+      filters: [{ name: "JSON Job (V1 / V2)", extensions: ["json"] }],
+    });
+    if (!picked) return;
+    const paths = Array.isArray(picked) ? picked : [picked];
+    setEditing((prev) => {
+      const existing = prev.json_files || [];
+      const merged = Array.from(new Set([...existing, ...paths]));
+      return { ...prev, json_files: merged };
+    });
+  };
+
+  const uploadQuickToCanLam = async () => {
+    const picked = await open({
+      multiple: true,
+      filters: [{ name: "JSON Job (V1 / V2)", extensions: ["json"] }],
+    });
+    if (!picked) return;
+    const paths = Array.isArray(picked) ? picked : [picked];
+    try {
+      const res = await api.uploadJsonsToCanLam(paths);
+      const total = res.uploaded_v1 + res.uploaded_v2;
+      if (total > 0) {
+        onNotify(`${t("batch.uploadedMsg")}: ${total}`);
+      }
+      refreshCanLamCount();
+    } catch (err) {
+      onNotify(String(err), true);
+    }
+  };
+
   const toggleWeekday = (d: number) => {
     setEditing((prev) => {
       const has = prev.days_of_week.includes(d);
@@ -257,7 +330,7 @@ export const SchedulerPanel: React.FC<SchedulerPanelProps> = ({
       </div>
 
       {/* Main Split: Form Editor + Active Schedules List */}
-      <div className="flex-1 grid grid-cols-1 lg:grid-cols-[410px_1fr] gap-4 overflow-hidden">
+      <div className="flex-1 grid grid-cols-1 lg:grid-cols-[540px_1fr] xl:grid-cols-[580px_1fr] gap-4 overflow-hidden">
         {/* Left: Create / Edit Form */}
         <div className="studio-card overflow-y-auto space-y-3.5">
           <div className="flex items-center justify-between pb-2 border-b border-surface-700">
@@ -475,6 +548,9 @@ export const SchedulerPanel: React.FC<SchedulerPanelProps> = ({
               <option value="scan_watch_folders">
                 {t("scheduler.actScanWatch")}
               </option>
+              <option value="run_json_list">
+                {t("scheduler.actRunList")}
+              </option>
               <option value="run_json_folder">
                 {t("scheduler.actRunFolder")}
               </option>
@@ -483,6 +559,95 @@ export const SchedulerPanel: React.FC<SchedulerPanelProps> = ({
               <option value="pause_queue">{t("scheduler.actPauseQueue")}</option>
             </select>
           </div>
+
+          {/* Quick CAN_LAM status + upload right inside Scheduler */}
+          {editing.action_type === "scan_watch_folders" && (
+            <div className="p-2.5 rounded-lg bg-surface-900 border border-surface-700 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-xs text-slate-300">
+                <FileJson className="w-4 h-4 text-accent-cyan shrink-0" />
+                <span>
+                  {t("scheduler.canLamReadyCount")}:{" "}
+                  <strong className="text-accent-cyan font-mono">
+                    {canLamCount}
+                  </strong>{" "}
+                  JSON
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={uploadQuickToCanLam}
+                className="studio-btn-cyan text-[11px] py-1 px-2.5"
+              >
+                <Upload className="w-3 h-3" />
+                {t("scheduler.addToCanLamBtn")}
+              </button>
+            </div>
+          )}
+
+          {/* Pre-attached JSON list for run_json_list */}
+          {editing.action_type === "run_json_list" && (
+            <div className="p-2.5 rounded-lg bg-surface-900 border border-surface-700 space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-medium text-slate-300">
+                  {t("scheduler.attachedJsonsLabel")} (
+                  {(editing.json_files || []).length})
+                </span>
+                <div className="flex items-center gap-1.5">
+                  {(editing.json_files || []).length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setEditing((prev) => ({ ...prev, json_files: [] }))
+                      }
+                      className="text-[10px] text-rose-400 hover:underline"
+                    >
+                      {t("scheduler.clearListBtn")}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={pickMultipleJsonsForTask}
+                    className="studio-btn-cyan text-[11px] py-1 px-2.5"
+                  >
+                    <Upload className="w-3 h-3" />
+                    {t("scheduler.pickMultiJsonsBtn")}
+                  </button>
+                </div>
+              </div>
+              {(editing.json_files || []).length === 0 ? (
+                <div className="text-[11px] text-slate-500 py-2 text-center border border-dashed border-surface-700 rounded-lg">
+                  {t("scheduler.attachedJsonsEmpty")}
+                </div>
+              ) : (
+                <div className="max-h-32 overflow-y-auto space-y-1 pr-1">
+                  {(editing.json_files || []).map((fp) => (
+                    <div
+                      key={fp}
+                      className="flex items-center justify-between gap-2 px-2 py-1 rounded bg-surface-850 border border-surface-700/70 text-[11px]"
+                    >
+                      <span className="truncate font-mono text-slate-200" title={fp}>
+                        {shortFileName(fp)}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setEditing((prev) => ({
+                            ...prev,
+                            json_files: (prev.json_files || []).filter(
+                              (x) => x !== fp
+                            ),
+                          }))
+                        }
+                        className="text-slate-400 hover:text-rose-400 shrink-0"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
 
           {(editing.action_type === "run_json_folder" ||
             editing.action_type === "run_json_file") && (
@@ -511,31 +676,118 @@ export const SchedulerPanel: React.FC<SchedulerPanelProps> = ({
             </div>
           )}
 
-          {(editing.action_type === "run_json_folder" ||
-            editing.action_type === "run_json_file") && (
-            <div>
-              <label className="text-[11px] text-slate-400 block mb-1">
-                {t("scheduler.templateOverride")}
-              </label>
-              <select
-                className="studio-select text-xs"
-                value={editing.template_override_id}
-                onChange={(e) =>
-                  setEditing({
-                    ...editing,
-                    template_override_id: e.target.value,
-                  })
-                }
-              >
-                <option value="">{t("scheduler.keepJsonTemplate")}</option>
-                {Object.values(config.templates).map((tpl) => (
-                  <option key={tpl.id} value={tpl.id}>
-                    {tpl.name} ({tpl.id})
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
+          {/* Pre-configured Style / Template / Channel & Run Mode (Applies to ALL JSON actions) */}
+          {editing.action_type !== "resume_queue" &&
+            editing.action_type !== "pause_queue" && (
+              <div className="p-3 rounded-xl bg-surface-900/90 border border-surface-700 space-y-2.5">
+                <div className="text-[11px] font-semibold text-accent-cyan flex items-center gap-1.5">
+                  <Palette className="w-3.5 h-3.5" />
+                  {t("scheduler.stylePreconfigHeader")}
+                </div>
+
+                <div className="space-y-2.5">
+                  <div>
+                    <label className="text-[11px] text-slate-400 block mb-1">
+                      {t("scheduler.channelOverride")}
+                    </label>
+                    <select
+                      className="studio-select text-xs"
+                      value={editing.channel_override_id || ""}
+                      onChange={(e) =>
+                        setEditing({
+                          ...editing,
+                          channel_override_id: e.target.value,
+                        })
+                      }
+                    >
+                      <option value="">{t("scheduler.keepJsonStyle")}</option>
+                      {Object.entries(config.channels)
+                        .sort(([idA, a], [idB, b]) => {
+                          const favDiff =
+                            Number(Boolean(b.is_favorite)) -
+                            Number(Boolean(a.is_favorite));
+                          if (favDiff !== 0) return favDiff;
+                          return idA.localeCompare(idB);
+                        })
+                        .map(([cid, ch]) => (
+                          <option key={cid} value={cid}>
+                            {ch.is_favorite ? "[*] " : ""}
+                            {cid} ({ch.channel_name})
+                          </option>
+                        ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <div className="flex items-center justify-between gap-2 mb-1">
+                      <label className="text-[11px] text-slate-400 truncate">
+                        {t("scheduler.templateOverride")}
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => setShowTplModal(true)}
+                        className="px-2 py-0.5 rounded text-[11px] text-accent-cyan bg-accent-cyan/10 hover:bg-accent-cyan/20 border border-accent-cyan/30 flex items-center gap-1 whitespace-nowrap shrink-0"
+                        title={t("editor.editTemplate")}
+                      >
+                        <SlidersHorizontal className="w-3 h-3 shrink-0" />
+                        {t("editor.editShort")}
+                      </button>
+                    </div>
+                    <select
+                      className="studio-select text-xs"
+                      value={editing.template_override_id}
+                      onChange={(e) =>
+                        setEditing({
+                          ...editing,
+                          template_override_id: e.target.value,
+                        })
+                      }
+                    >
+                      <option value="">{t("scheduler.keepJsonTemplate")}</option>
+                      {Object.values(config.templates).map((tpl) => (
+                        <option key={tpl.id} value={tpl.id}>
+                          {tpl.name} ({tpl.id})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between pt-1.5 border-t border-surface-800">
+                  <span className="text-[11px] text-slate-400">
+                    {t("scheduler.runModeLabel")}
+                  </span>
+                  <div className="flex rounded-lg overflow-hidden border border-surface-700 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setEditing({ ...editing, sequential_mode: true })
+                      }
+                      className={`px-2.5 py-1 font-medium transition-colors ${
+                        editing.sequential_mode
+                          ? "bg-accent-cyan/20 text-accent-cyan"
+                          : "bg-surface-900 text-slate-400 hover:text-white"
+                      }`}
+                    >
+                      {t("batch.runModeSeq")}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setEditing({ ...editing, sequential_mode: false })
+                      }
+                      className={`px-2.5 py-1 font-medium transition-colors ${
+                        !editing.sequential_mode
+                          ? "bg-accent-cyan/20 text-accent-cyan"
+                          : "bg-surface-900 text-slate-400 hover:text-white"
+                      }`}
+                    >
+                      {t("batch.runModeFull")} ({config.hardware.max_workers}x)
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
 
           <button
             type="button"
@@ -607,13 +859,39 @@ export const SchedulerPanel: React.FC<SchedulerPanelProps> = ({
                         </span>
                       </div>
 
-                      <div className="text-[11px] text-slate-400 mt-1 flex flex-wrap items-center gap-2">
+                      <div className="text-[11px] text-slate-400 mt-1 flex flex-wrap items-center gap-1.5">
                         <span>{t(`scheduler.actionShort.${item.action_type}`)}</span>
+                        {item.action_type === "run_json_list" && (
+                          <span className="px-1.5 py-0.5 rounded bg-surface-800 border border-surface-700 font-mono text-[10px] text-slate-200">
+                            {(item.json_files || []).length} JSON
+                          </span>
+                        )}
                         {item.target_path && (
                           <span className="font-mono text-slate-500 truncate max-w-xs">
                             ({item.target_path})
                           </span>
                         )}
+                        {item.action_type !== "resume_queue" &&
+                          item.action_type !== "pause_queue" && (
+                            <>
+                              <span className="px-1.5 py-0.5 rounded bg-accent-cyan/10 border border-accent-cyan/30 text-[10px] text-accent-cyan">
+                                {item.template_override_id
+                                  ? config.templates[item.template_override_id]
+                                      ?.name || item.template_override_id
+                                  : t("scheduler.badgeFromJson")}
+                              </span>
+                              {item.channel_override_id && (
+                                <span className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-[10px] text-amber-300">
+                                  {item.channel_override_id}
+                                </span>
+                              )}
+                              <span className="px-1.5 py-0.5 rounded bg-surface-800 text-[10px] text-slate-300">
+                                {item.sequential_mode
+                                  ? t("batch.runModeSeq")
+                                  : `${t("batch.runModeFull")} ${config.hardware.max_workers}x`}
+                              </span>
+                            </>
+                          )}
                       </div>
                     </div>
 
@@ -703,6 +981,49 @@ export const SchedulerPanel: React.FC<SchedulerPanelProps> = ({
           )}
         </div>
       </div>
+
+      {/* Synced Visual Template Studio Dialog right inside Scheduler */}
+      {showTplModal && (
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full h-full max-w-[1400px] max-h-[92vh] rounded-2xl bg-surface-950 border border-surface-700 shadow-2xl flex flex-col overflow-hidden">
+            <div className="flex items-center justify-between px-4 py-3 bg-surface-900 border-b border-surface-700 shrink-0">
+              <div className="flex items-center gap-2">
+                <Palette className="w-4 h-4 text-accent-cyan" />
+                <span className="text-sm font-bold text-white">
+                  {t("editor.templateModalTitle")}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowTplModal(false)}
+                className="studio-btn-ghost px-2.5 py-1"
+              >
+                <X className="w-4 h-4" />
+                {t("editor.closeModal")}
+              </button>
+            </div>
+            <div className="flex-1 p-4 overflow-hidden">
+              <TemplateStudio
+                config={config}
+                fonts={fonts}
+                initialTemplateId={
+                  editing.template_override_id ||
+                  Object.keys(config.templates)[0] ||
+                  "v1_classic"
+                }
+                onSelectTemplateId={(nextId) => {
+                  setEditing((prev) => ({
+                    ...prev,
+                    template_override_id: nextId,
+                  }));
+                }}
+                onSaveConfig={onSaveConfig}
+                onNotify={onNotify}
+              />
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

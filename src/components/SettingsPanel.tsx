@@ -2,31 +2,41 @@ import React, { useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
   Bell,
+  Check,
   CheckCircle2,
   Cpu,
   Download,
   FolderOpen,
   History,
+  Palette,
+  Pencil,
   Plus,
   RefreshCw,
   Save,
   Send,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
+  Star,
   Trash2,
+  X,
   XCircle,
 } from "lucide-react";
 import { api } from "../api";
 import { useI18n } from "../i18n";
 import type {
   AppConfig,
+  AssetItem,
+  FontEntry,
   HistoryEntry,
   ProcessedSourceEntry,
   ToolStatus,
 } from "../types";
+import { TemplateStudio } from "./TemplateStudio";
 
 interface SettingsPanelProps {
   config: AppConfig;
+  fonts: FontEntry[];
   toolStatus: ToolStatus | null;
   history: Record<string, HistoryEntry[]>;
   onHistoryChange: (next: Record<string, HistoryEntry[]>) => void;
@@ -38,6 +48,7 @@ interface SettingsPanelProps {
 type SettingsTab =
   | "hardware"
   | "channels"
+  | "templates"
   | "ai_sub"
   | "monetization"
   | "notifications"
@@ -45,6 +56,7 @@ type SettingsTab =
 
 export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   config,
+  fonts,
   toolStatus,
   history,
   onHistoryChange,
@@ -61,6 +73,17 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   const [newMapDir, setNewMapDir] = useState("");
   const [newChannelId, setNewChannelId] = useState("");
   const [newV1PresetId, setNewV1PresetId] = useState("");
+  const [channelFilter, setChannelFilter] = useState<"all" | "favorites">("all");
+  const [editingChannel, setEditingChannel] = useState<{
+    oldId: string;
+    value: string;
+  } | null>(null);
+  const [customBgIds, setCustomBgIds] = useState<Record<string, boolean>>({});
+  const [assets, setAssets] = useState<AssetItem[]>([]);
+  const [tplModalTarget, setTplModalTarget] = useState<{
+    channelId: string | null;
+    templateId: string;
+  } | null>(null);
   const [availableModels, setAvailableModels] = useState<string[]>([
     "gemini-3.5-flash-lite",
     "gemini-3-flash-preview",
@@ -90,6 +113,9 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   useEffect(() => {
     if (tab === "monetization") {
       api.listProcessedSources().then(setLedger).catch(() => {});
+    }
+    if (tab === "channels") {
+      api.scanAssetLibrary().then(setAssets).catch(() => {});
     }
   }, [tab]);
 
@@ -291,27 +317,90 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
   const addChannel = () => {
     const id = newChannelId.trim();
     if (!id) return;
+    if (draft.channels[id]) {
+      onNotify(`${t("settings.channelIdExists")}: ${id}`, true);
+      return;
+    }
     setDraft((prev) => ({
       ...prev,
       channels: {
         ...prev.channels,
         [id]: {
           channel_name: id,
-          default_template: "tem2",
-          default_crop: "4:3",
+          default_template: Object.keys(prev.templates)[0] || "tem2",
+          default_crop: "16:9",
           default_bg_type: "v",
           default_bg_index: "1",
-          default_bg_code: `${prev.employee_info.code || "N"}.v.1`,
-          default_speed: 1.15,
-          default_auto_sub: true,
+          default_bg_code: "",
+          default_speed: 1.0,
+          default_auto_sub: false,
           default_hook_video: "",
           default_outro_video: "",
-          watermark_text: `@${id}`,
-          default_style: { font: "1", color: "1", bg: "1" },
+          watermark_text: `@${id.replace(/\s+/g, "")}`,
+          default_style: { font: "1", color: "1", bg: "2" },
+          is_favorite: false,
         },
       },
     }));
     setNewChannelId("");
+  };
+
+  const commitRenameChannel = async () => {
+    if (!editingChannel) return;
+    const oldId = editingChannel.oldId;
+    const nextId = editingChannel.value.trim();
+    if (!nextId) {
+      onNotify(t("settings.channelIdEmpty"), true);
+      return;
+    }
+    if (nextId === oldId) {
+      setEditingChannel(null);
+      return;
+    }
+    if (draft.channels[nextId]) {
+      onNotify(`${t("settings.channelIdExists")}: ${nextId}`, true);
+      return;
+    }
+    const nextChannels: typeof draft.channels = {};
+    for (const [k, v] of Object.entries(draft.channels)) {
+      if (k === oldId) {
+        nextChannels[nextId] = v;
+      } else {
+        nextChannels[k] = v;
+      }
+    }
+    const nextDraft = { ...draft, channels: nextChannels };
+    setDraft(nextDraft);
+    setEditingChannel(null);
+    try {
+      await onSaveConfig(nextDraft);
+      onNotify(`${t("settings.channelRenamed")}: ${nextId}`);
+    } catch (err) {
+      onNotify(`${t("settings.saveFailed")}: ${String(err)}`, true);
+    }
+  };
+
+  const pickChannelMedia = async (
+    channelId: string,
+    field: "default_hook_video" | "default_outro_video" | "default_bg_code",
+    extensions: string[]
+  ) => {
+    const picked = await open({
+      multiple: false,
+      filters: [{ name: "Media", extensions }],
+    });
+    if (typeof picked !== "string") return;
+    setDraft((prev) => {
+      const ch = prev.channels[channelId];
+      if (!ch) return prev;
+      return {
+        ...prev,
+        channels: {
+          ...prev.channels,
+          [channelId]: { ...ch, [field]: picked },
+        },
+      };
+    });
   };
 
   const addV1Preset = () => {
@@ -354,14 +443,22 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
       <div className="studio-card flex flex-wrap items-center justify-between gap-2 shrink-0">
         <div className="flex flex-wrap gap-1.5">
           {(
-            [
-              ["hardware", t("settings.tabHardware")],
-              ["channels", t("settings.tabChannels")],
-              ["ai_sub", t("settings.tabAiSub")],
-              ["monetization", t("settings.tabMonetize")],
-              ["notifications", t("settings.tabNotify")],
-              ["history", t("settings.tabHistory")],
-            ] as [SettingsTab, string][]
+            (config.pro_mode
+              ? [
+                  ["hardware", t("settings.tabHardware")],
+                  ["channels", t("settings.tabChannels")],
+                  ["templates", t("settings.tabTemplates")],
+                  ["ai_sub", t("settings.tabAiSub")],
+                  ["monetization", t("settings.tabMonetize")],
+                  ["notifications", t("settings.tabNotify")],
+                  ["history", t("settings.tabHistory")],
+                ]
+              : [
+                  ["hardware", t("settings.tabHardware")],
+                  ["channels", t("settings.tabChannels")],
+                  ["templates", t("settings.tabTemplates")],
+                  ["history", t("settings.tabHistory")],
+                ]) as [SettingsTab, string][]
           ).map(([k, label]) => (
             <button
               key={k}
@@ -400,7 +497,24 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
       </div>
 
       {/* Content */}
-      <div className="flex-1 overflow-y-auto space-y-4 pr-1 pb-6">
+      <div
+        className={
+          tab === "templates"
+            ? "flex-1 overflow-hidden"
+            : "flex-1 overflow-y-auto space-y-4 pr-1 pb-6"
+        }
+      >
+        {tab === "templates" && (
+          <TemplateStudio
+            config={draft}
+            fonts={fonts}
+            onSaveConfig={async (next) => {
+              setDraft(next);
+              await onSaveConfig(next);
+            }}
+            onNotify={onNotify}
+          />
+        )}
         {tab === "hardware" && (
           <>
             <div className="studio-card space-y-3">
@@ -580,6 +694,27 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
               </div>
               <div>
                 <label className="text-[11px] text-slate-400 block mb-1">
+                  {t("settings.rollbackRetries")} ({draft.download_max_retries ?? 2})
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  max={5}
+                  className="studio-input"
+                  value={draft.download_max_retries ?? 2}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      download_max_retries: Math.max(
+                        0,
+                        Math.min(5, parseInt(e.target.value, 10) || 0)
+                      ),
+                    })
+                  }
+                />
+              </div>
+              <div>
+                <label className="text-[11px] text-slate-400 block mb-1">
                   {t("settings.cookiesBrowser")}
                 </label>
                 <select
@@ -606,6 +741,16 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                 {t("settings.dirsHeader")}
               </h3>
               {[
+                [
+                  t("settings.workspaceDir"),
+                  draft.workspace_dir || "",
+                  true,
+                  (v: string) =>
+                    setDraft({
+                      ...draft,
+                      workspace_dir: v,
+                    }),
+                ],
                 [
                   t("settings.outputDir"),
                   draft.hardware.output_dir,
@@ -803,15 +948,46 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
             </div>
 
             <div className="studio-card space-y-3">
-              <div className="flex items-center justify-between gap-2">
-                <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
-                  {t("settings.channelsHeader")} ({Object.keys(draft.channels).length})
-                </h3>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
+                    {t("settings.channelsHeader")} ({Object.keys(draft.channels).length})
+                  </h3>
+                  <div className="flex rounded-lg overflow-hidden border border-surface-700 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => setChannelFilter("all")}
+                      className={`px-2.5 py-0.5 font-medium transition-colors ${
+                        channelFilter === "all"
+                          ? "bg-accent text-white"
+                          : "bg-surface-900 text-slate-400 hover:text-white"
+                      }`}
+                    >
+                      {t("assets.catAll")} ({Object.keys(draft.channels).length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setChannelFilter("favorites")}
+                      className={`px-2.5 py-0.5 font-medium flex items-center gap-1 transition-colors ${
+                        channelFilter === "favorites"
+                          ? "bg-amber-500/20 text-amber-300"
+                          : "bg-surface-900 text-slate-400 hover:text-white"
+                      }`}
+                    >
+                      <Star className="w-3 h-3 fill-amber-400 text-amber-400" />
+                      {t("settings.favoritesOnly")} (
+                      {Object.values(draft.channels).filter((c) => c.is_favorite).length})
+                    </button>
+                  </div>
+                </div>
                 <div className="flex gap-2">
                   <input
-                    className="studio-input w-44 text-xs"
+                    className="studio-input w-52 text-xs"
                     value={newChannelId}
                     onChange={(e) => setNewChannelId(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") addChannel();
+                    }}
                     placeholder={t("settings.channelIdPlaceholder")}
                   />
                   <button type="button" onClick={addChannel} className="studio-btn-cyan">
@@ -821,167 +997,601 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                 </div>
               </div>
 
-              <div className="space-y-2">
-                {Object.entries(draft.channels).map(([id, ch]) => (
-                  <div
-                    key={id}
-                    className="p-3 rounded-lg bg-surface-900 border border-surface-700 space-y-2"
-                  >
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-mono font-bold text-accent-cyan">
-                        {id}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const next = { ...draft.channels };
-                          delete next[id];
-                          setDraft({ ...draft, channels: next });
-                        }}
-                        className="text-slate-400 hover:text-rose-400"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+              {(() => {
+                const bgAssets = assets.filter(
+                  (a) => a.category === "bg_video" || a.category === "bg_image"
+                );
+                const hookAssets = assets.filter((a) => a.category === "hook");
+                const outroAssets = assets.filter((a) => a.category === "outro");
+                const empCode = draft.employee_info.code?.trim() || "N";
+                const baseBgOptions: { value: string; label: string }[] = [];
+                const seenBg = new Set<string>();
+                for (const item of bgAssets) {
+                  const val = item.bg_code || item.path;
+                  if (val && !seenBg.has(val)) {
+                    seenBg.add(val);
+                    baseBgOptions.push({
+                      value: val,
+                      label: item.bg_code ? `${item.bg_code} - ${item.name}` : item.name,
+                    });
+                  }
+                }
+                for (const presetBg of [`${empCode}.v.1`, `${empCode}.v.2`, `${empCode}.i.1`]) {
+                  if (!seenBg.has(presetBg)) {
+                    seenBg.add(presetBg);
+                    baseBgOptions.push({ value: presetBg, label: presetBg });
+                  }
+                }
+
+                const cropOptions = [
+                  { value: "16:9", label: t("editor.crop169") },
+                  { value: "4:3", label: t("editor.crop43") },
+                  { value: "1:1", label: t("editor.crop11") },
+                  { value: "3:4", label: t("editor.crop34") },
+                  { value: "9:16", label: t("editor.crop916") },
+                  { value: "original", label: t("editor.cropOriginal") },
+                ];
+                const speedOptions = [
+                  0.75, 0.85, 0.9, 1.0, 1.05, 1.1, 1.15, 1.2, 1.25, 1.3, 1.4, 1.5, 1.75, 2.0,
+                ];
+
+                const sortedChannels = Object.entries(draft.channels)
+                  .filter(([, ch]) => (channelFilter === "favorites" ? Boolean(ch.is_favorite) : true))
+                  .sort(([idA, a], [idB, b]) => {
+                    const favDiff = Number(Boolean(b.is_favorite)) - Number(Boolean(a.is_favorite));
+                    if (favDiff !== 0) return favDiff;
+                    return idA.localeCompare(idB);
+                  });
+
+                if (sortedChannels.length === 0) {
+                  return (
+                    <div className="p-6 text-center text-xs text-slate-400 rounded-lg bg-surface-900 border border-surface-700">
+                      {channelFilter === "favorites"
+                        ? t("settings.noFavoriteChannels")
+                        : t("settings.noChannelsYet")}
                     </div>
-                    <div className="grid grid-cols-2 md:grid-cols-5 gap-2">
-                      <input
-                        className="studio-input text-xs"
-                        value={ch.channel_name}
-                        onChange={(e) =>
-                          setDraft({
-                            ...draft,
-                            channels: {
-                              ...draft.channels,
-                              [id]: { ...ch, channel_name: e.target.value },
-                            },
-                          })
-                        }
-                        placeholder={t("settings.channelNamePlaceholder")}
-                      />
-                      <select
-                        className="studio-select text-xs"
-                        value={ch.default_template}
-                        onChange={(e) =>
-                          setDraft({
-                            ...draft,
-                            channels: {
-                              ...draft.channels,
-                              [id]: { ...ch, default_template: e.target.value },
-                            },
-                          })
-                        }
-                      >
-                        {Object.values(draft.templates).map((tpl) => (
-                          <option key={tpl.id} value={tpl.id}>
-                            {tpl.id}
-                          </option>
-                        ))}
-                      </select>
-                      <input
-                        className="studio-input text-xs"
-                        value={ch.default_crop}
-                        onChange={(e) =>
-                          setDraft({
-                            ...draft,
-                            channels: {
-                              ...draft.channels,
-                              [id]: { ...ch, default_crop: e.target.value },
-                            },
-                          })
-                        }
-                        placeholder="4:3"
-                      />
-                      <input
-                        className="studio-input text-xs"
-                        value={ch.default_bg_code}
-                        onChange={(e) =>
-                          setDraft({
-                            ...draft,
-                            channels: {
-                              ...draft.channels,
-                              [id]: { ...ch, default_bg_code: e.target.value },
-                            },
-                          })
-                        }
-                        placeholder="N.v.1"
-                      />
-                      <input
-                        className="studio-input text-xs"
-                        value={ch.watermark_text}
-                        onChange={(e) =>
-                          setDraft({
-                            ...draft,
-                            channels: {
-                              ...draft.channels,
-                              [id]: { ...ch, watermark_text: e.target.value },
-                            },
-                          })
-                        }
-                        placeholder="@Watermark"
-                      />
-                    </div>
-                    <div className="flex flex-wrap items-center gap-4 pt-1 border-t border-surface-800 text-[11px] text-slate-300">
-                      <label className="flex items-center gap-1.5">
-                        <span>{t("editor.speed")}:</span>
-                        <input
-                          type="number"
-                          step="0.05"
-                          min="0.5"
-                          max="3"
-                          className="studio-input w-20 text-xs py-0.5 px-2"
-                          value={ch.default_speed}
-                          onChange={(e) =>
-                            setDraft({
-                              ...draft,
-                              channels: {
-                                ...draft.channels,
-                                [id]: {
-                                  ...ch,
-                                  default_speed: parseFloat(e.target.value) || 1.0,
-                                },
-                              },
-                            })
-                          }
-                        />
-                      </label>
-                      <label className="flex items-center gap-1.5 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={ch.default_auto_sub}
-                          onChange={(e) =>
-                            setDraft({
-                              ...draft,
-                              channels: {
-                                ...draft.channels,
-                                [id]: { ...ch, default_auto_sub: e.target.checked },
-                              },
-                            })
-                          }
-                          className="accent-accent"
-                        />
-                        <span>{t("editor.autoSub")}</span>
-                      </label>
-                      <input
-                        className="studio-input text-xs py-0.5 px-2 flex-1 min-w-[180px]"
-                        value={ch.default_outro_video || ""}
-                        onChange={(e) =>
-                          setDraft({
-                            ...draft,
-                            channels: {
-                              ...draft.channels,
-                              [id]: { ...ch, default_outro_video: e.target.value },
-                            },
-                          })
-                        }
-                        placeholder={t("settings.outroDefaultPlaceholder")}
-                      />
-                    </div>
+                  );
+                }
+
+                const shortPath = (p: string) => {
+                  const parts = p.split(/[\\/]/);
+                  return parts[parts.length - 1] || p;
+                };
+
+                return (
+                  <div className="space-y-3">
+                    {sortedChannels.map(([id, ch]) => {
+                      const isRenaming = editingChannel?.oldId === id;
+                      const currentCrop = ch.default_crop || "16:9";
+                      const hasCropInList = cropOptions.some((o) => o.value === currentCrop);
+                      const currentSpeed = Number(ch.default_speed || 1.0);
+                      const hasSpeedInList = speedOptions.some(
+                        (s) => Math.abs(s - currentSpeed) < 0.001
+                      );
+                      const currentBg = ch.default_bg_code || "";
+                      const hasBgInList =
+                        currentBg === "" || baseBgOptions.some((o) => o.value === currentBg);
+                      const showCustomBgInput = Boolean(customBgIds[id]);
+                      const currentHook = ch.default_hook_video || "";
+                      const hasHookInList =
+                        currentHook === "" || hookAssets.some((h) => h.path === currentHook);
+                      const currentOutro = ch.default_outro_video || "";
+                      const hasOutroInList =
+                        currentOutro === "" || outroAssets.some((o) => o.path === currentOutro);
+
+                      return (
+                        <div
+                          key={id}
+                          className={`p-3.5 rounded-xl bg-surface-900 border space-y-3 transition-colors ${
+                            ch.is_favorite
+                              ? "border-amber-500/50 shadow-sm shadow-amber-500/10"
+                              : "border-surface-700"
+                          }`}
+                        >
+                          {/* Channel Card Header: Favorite Star + Editable Channel Code + Delete */}
+                          <div className="flex items-center justify-between gap-2 pb-2 border-b border-surface-800">
+                            <div className="flex items-center gap-2 min-w-0 flex-1">
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  const nextDraft = {
+                                    ...draft,
+                                    channels: {
+                                      ...draft.channels,
+                                      [id]: { ...ch, is_favorite: !ch.is_favorite },
+                                    },
+                                  };
+                                  setDraft(nextDraft);
+                                  try {
+                                    await onSaveConfig(nextDraft);
+                                  } catch (err) {
+                                    onNotify(String(err), true);
+                                  }
+                                }}
+                                title={t("settings.toggleFavorite")}
+                                className={`p-1 rounded-md transition-colors ${
+                                  ch.is_favorite
+                                    ? "text-amber-400 bg-amber-500/15 hover:bg-amber-500/25"
+                                    : "text-slate-500 hover:text-amber-300 hover:bg-surface-800"
+                                }`}
+                              >
+                                <Star
+                                  className={`w-4 h-4 ${
+                                    ch.is_favorite ? "fill-amber-400" : ""
+                                  }`}
+                                />
+                              </button>
+
+                              {isRenaming ? (
+                                <div className="flex items-center gap-1.5 flex-1 max-w-sm">
+                                  <input
+                                    autoFocus
+                                    className="studio-input text-xs py-1 font-mono"
+                                    value={editingChannel.value}
+                                    onChange={(e) =>
+                                      setEditingChannel({
+                                        oldId: id,
+                                        value: e.target.value,
+                                      })
+                                    }
+                                    onKeyDown={(e) => {
+                                      if (e.key === "Enter") commitRenameChannel();
+                                      if (e.key === "Escape") setEditingChannel(null);
+                                    }}
+                                    placeholder={t("settings.channelIdPlaceholder")}
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={commitRenameChannel}
+                                    className="studio-btn-cyan px-2 py-1"
+                                    title={t("settings.saveChanges")}
+                                  >
+                                    <Check className="w-3.5 h-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setEditingChannel(null)}
+                                    className="studio-btn-ghost px-2 py-1"
+                                    title={t("tracker.cancel")}
+                                  >
+                                    <X className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
+                              ) : (
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setEditingChannel({ oldId: id, value: id })
+                                    }
+                                    title={t("settings.renameChannelHint")}
+                                    className="flex items-center gap-1.5 text-left group min-w-0"
+                                  >
+                                    <span className="text-xs font-mono font-bold text-accent-cyan truncate group-hover:underline">
+                                      {id}
+                                    </span>
+                                    <Pencil className="w-3 h-3 text-slate-400 group-hover:text-accent-cyan shrink-0" />
+                                  </button>
+                                  {ch.is_favorite && (
+                                    <span className="px-1.5 py-0.5 rounded text-[10px] font-medium bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                                      {t("settings.favoriteBadge")}
+                                    </span>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const next = { ...draft.channels };
+                                delete next[id];
+                                setDraft({ ...draft, channels: next });
+                              }}
+                              title={t("batch.delete")}
+                              className="p-1 rounded text-slate-400 hover:text-rose-400 hover:bg-surface-800"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+
+                          {/* Row 1: Core Channel Properties with Clear Labels & Selects */}
+                          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
+                            <div>
+                              <label className="text-[10px] font-medium text-slate-400 block mb-1">
+                                {t("settings.lblChannelDisplayName")}
+                              </label>
+                              <input
+                                className="studio-input text-xs"
+                                value={ch.channel_name}
+                                onChange={(e) =>
+                                  setDraft({
+                                    ...draft,
+                                    channels: {
+                                      ...draft.channels,
+                                      [id]: { ...ch, channel_name: e.target.value },
+                                    },
+                                  })
+                                }
+                                placeholder={t("settings.channelNamePlaceholder")}
+                              />
+                            </div>
+
+                            <div>
+                              <div className="flex items-center justify-between mb-1">
+                                <label className="text-[10px] font-medium text-slate-400 block">
+                                  {t("settings.lblChannelTemplate")}
+                                </label>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setTplModalTarget({
+                                      channelId: id,
+                                      templateId: ch.default_template,
+                                    })
+                                  }
+                                  className="px-1.5 py-0.5 rounded text-[10px] text-accent-cyan bg-accent-cyan/10 hover:bg-accent-cyan/20 border border-accent-cyan/30 flex items-center gap-1 transition-colors"
+                                  title={t("editor.editTemplate")}
+                                >
+                                  <SlidersHorizontal className="w-2.5 h-2.5" />
+                                  {t("editor.editShort")}
+                                </button>
+                              </div>
+                              <select
+                                className="studio-select text-xs"
+                                value={ch.default_template}
+                                onChange={(e) =>
+                                  setDraft({
+                                    ...draft,
+                                    channels: {
+                                      ...draft.channels,
+                                      [id]: { ...ch, default_template: e.target.value },
+                                    },
+                                  })
+                                }
+                              >
+                                {Object.values(draft.templates).map((tpl) => (
+                                  <option key={tpl.id} value={tpl.id}>
+                                    {tpl.name} ({tpl.id})
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+
+                            <div>
+                              <label className="text-[10px] font-medium text-slate-400 block mb-1">
+                                {t("settings.lblChannelCrop")}
+                              </label>
+                              <select
+                                className="studio-select text-xs"
+                                value={currentCrop}
+                                onChange={(e) =>
+                                  setDraft({
+                                    ...draft,
+                                    channels: {
+                                      ...draft.channels,
+                                      [id]: { ...ch, default_crop: e.target.value },
+                                    },
+                                  })
+                                }
+                              >
+                                {!hasCropInList && (
+                                  <option value={currentCrop}>{currentCrop}</option>
+                                )}
+                                {cropOptions.map((opt) => (
+                                  <option key={opt.value} value={opt.value}>
+                                    {opt.label}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+
+                            <div>
+                              <label className="text-[10px] font-medium text-slate-400 block mb-1">
+                                {t("settings.lblChannelBg")}
+                              </label>
+                              {showCustomBgInput ? (
+                                <div className="flex gap-1">
+                                  <input
+                                    className="studio-input text-xs flex-1"
+                                    value={currentBg}
+                                    onChange={(e) =>
+                                      setDraft({
+                                        ...draft,
+                                        channels: {
+                                          ...draft.channels,
+                                          [id]: { ...ch, default_bg_code: e.target.value },
+                                        },
+                                      })
+                                    }
+                                    placeholder="N.v.1"
+                                  />
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      pickChannelMedia(id, "default_bg_code", [
+                                        "mp4",
+                                        "mov",
+                                        "mkv",
+                                        "png",
+                                        "jpg",
+                                        "jpeg",
+                                        "webp",
+                                      ])
+                                    }
+                                    className="studio-btn-ghost px-2"
+                                    title={t("editor.browse")}
+                                  >
+                                    <FolderOpen className="w-3.5 h-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setCustomBgIds((prev) => ({ ...prev, [id]: false }))
+                                    }
+                                    className="studio-btn-ghost px-1.5"
+                                    title={t("tracker.cancel")}
+                                  >
+                                    <X className="w-3 h-3" />
+                                  </button>
+                                </div>
+                              ) : (
+                                <div className="flex gap-1">
+                                  <select
+                                    className="studio-select text-xs flex-1"
+                                    value={currentBg}
+                                    onChange={(e) => {
+                                      if (e.target.value === "__custom__") {
+                                        setCustomBgIds((prev) => ({
+                                          ...prev,
+                                          [id]: true,
+                                        }));
+                                        return;
+                                      }
+                                      setDraft({
+                                        ...draft,
+                                        channels: {
+                                          ...draft.channels,
+                                          [id]: {
+                                            ...ch,
+                                            default_bg_code: e.target.value,
+                                          },
+                                        },
+                                      });
+                                    }}
+                                  >
+                                    <option value="">{t("settings.optNone")}</option>
+                                    {!hasBgInList && (
+                                      <option value={currentBg}>
+                                        {shortPath(currentBg)}
+                                      </option>
+                                    )}
+                                    {baseBgOptions.map((opt) => (
+                                      <option key={opt.value} value={opt.value}>
+                                        {opt.label}
+                                      </option>
+                                    ))}
+                                    <option value="__custom__">
+                                      {t("settings.optCustomBg")}
+                                    </option>
+                                  </select>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      pickChannelMedia(id, "default_bg_code", [
+                                        "mp4",
+                                        "mov",
+                                        "mkv",
+                                        "png",
+                                        "jpg",
+                                        "jpeg",
+                                        "webp",
+                                      ])
+                                    }
+                                    className="studio-btn-ghost px-2 shrink-0"
+                                    title={t("editor.browse")}
+                                  >
+                                    <FolderOpen className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+
+                            <div>
+                              <label className="text-[10px] font-medium text-slate-400 block mb-1">
+                                {t("settings.lblChannelWatermark")}
+                              </label>
+                              <input
+                                className="studio-input text-xs"
+                                value={ch.watermark_text}
+                                onChange={(e) =>
+                                  setDraft({
+                                    ...draft,
+                                    channels: {
+                                      ...draft.channels,
+                                      [id]: { ...ch, watermark_text: e.target.value },
+                                    },
+                                  })
+                                }
+                                placeholder="@TenKenh"
+                              />
+                            </div>
+                          </div>
+
+                          {/* Row 2: Speed Select, Auto-Sub, Default Hook & Outro Selects */}
+                          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5 pt-2 border-t border-surface-800">
+                            <div>
+                              <label className="text-[10px] font-medium text-slate-400 block mb-1">
+                                {t("settings.lblChannelSpeed")}
+                              </label>
+                              <select
+                                className="studio-select text-xs"
+                                value={String(currentSpeed)}
+                                onChange={(e) =>
+                                  setDraft({
+                                    ...draft,
+                                    channels: {
+                                      ...draft.channels,
+                                      [id]: {
+                                        ...ch,
+                                        default_speed: parseFloat(e.target.value) || 1.0,
+                                      },
+                                    },
+                                  })
+                                }
+                              >
+                                {!hasSpeedInList && (
+                                  <option value={String(currentSpeed)}>
+                                    {currentSpeed}x
+                                  </option>
+                                )}
+                                {speedOptions.map((spd) => (
+                                  <option key={spd} value={String(spd)}>
+                                    {spd === 1.0
+                                      ? `1.0x (${t("settings.speedNormal")})`
+                                      : `${spd}x`}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+
+                            <div>
+                              <label className="text-[10px] font-medium text-slate-400 block mb-1">
+                                {t("settings.lblChannelAutoSub")}
+                              </label>
+                              <label className="h-[34px] px-2.5 rounded-lg bg-surface-850 border border-surface-700 flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
+                                <input
+                                  type="checkbox"
+                                  checked={ch.default_auto_sub}
+                                  onChange={(e) =>
+                                    setDraft({
+                                      ...draft,
+                                      channels: {
+                                        ...draft.channels,
+                                        [id]: {
+                                          ...ch,
+                                          default_auto_sub: e.target.checked,
+                                        },
+                                      },
+                                    })
+                                  }
+                                  className="accent-accent"
+                                />
+                                <span className="truncate">{t("editor.autoSub")}</span>
+                              </label>
+                            </div>
+
+                            <div>
+                              <label className="text-[10px] font-medium text-slate-400 block mb-1">
+                                {t("settings.lblChannelHook")}
+                              </label>
+                              <div className="flex gap-1">
+                                <select
+                                  className="studio-select text-xs flex-1"
+                                  value={currentHook}
+                                  onChange={(e) =>
+                                    setDraft({
+                                      ...draft,
+                                      channels: {
+                                        ...draft.channels,
+                                        [id]: {
+                                          ...ch,
+                                          default_hook_video: e.target.value,
+                                        },
+                                      },
+                                    })
+                                  }
+                                >
+                                  <option value="">{t("settings.optNone")}</option>
+                                  {!hasHookInList && (
+                                    <option value={currentHook}>
+                                      {shortPath(currentHook)}
+                                    </option>
+                                  )}
+                                  {hookAssets.map((item) => (
+                                    <option key={item.id} value={item.path}>
+                                      {item.name}
+                                    </option>
+                                  ))}
+                                </select>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    pickChannelMedia(id, "default_hook_video", [
+                                      "mp4",
+                                      "mov",
+                                      "mkv",
+                                      "webm",
+                                    ])
+                                  }
+                                  className="studio-btn-ghost px-2 shrink-0"
+                                  title={t("editor.browse")}
+                                >
+                                  <FolderOpen className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </div>
+
+                            <div>
+                              <label className="text-[10px] font-medium text-slate-400 block mb-1">
+                                {t("settings.lblChannelOutro")}
+                              </label>
+                              <div className="flex gap-1">
+                                <select
+                                  className="studio-select text-xs flex-1"
+                                  value={currentOutro}
+                                  onChange={(e) =>
+                                    setDraft({
+                                      ...draft,
+                                      channels: {
+                                        ...draft.channels,
+                                        [id]: {
+                                          ...ch,
+                                          default_outro_video: e.target.value,
+                                        },
+                                      },
+                                    })
+                                  }
+                                >
+                                  <option value="">{t("settings.optNone")}</option>
+                                  {!hasOutroInList && (
+                                    <option value={currentOutro}>
+                                      {shortPath(currentOutro)}
+                                    </option>
+                                  )}
+                                  {outroAssets.map((item) => (
+                                    <option key={item.id} value={item.path}>
+                                      {item.name}
+                                    </option>
+                                  ))}
+                                </select>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    pickChannelMedia(id, "default_outro_video", [
+                                      "mp4",
+                                      "mov",
+                                      "mkv",
+                                      "webm",
+                                    ])
+                                  }
+                                  className="studio-btn-ghost px-2 shrink-0"
+                                  title={t("editor.browse")}
+                                >
+                                  <FolderOpen className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })}
                   </div>
-                ))}
-              </div>
+                );
+              })()}
             </div>
 
-            {/* V1 Presets Management (100% parity with TikTok_Tool_Pro v1_presets) */}
+            {/* V1 Presets Management (with labels and selectboxes) */}
             <div className="studio-card space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-300">
@@ -993,6 +1603,9 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
                     className="studio-input w-40 text-xs"
                     value={newV1PresetId}
                     onChange={(e) => setNewV1PresetId(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") addV1Preset();
+                    }}
                     placeholder="M1K2"
                   />
                   <button
@@ -1007,82 +1620,143 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
               </div>
 
               <div className="space-y-2">
-                {Object.entries(draft.v1_presets).map(([id, preset]) => (
-                  <div
-                    key={id}
-                    className="grid grid-cols-[72px_1fr_70px_70px_70px_30px] items-center gap-2 p-2 rounded-lg bg-surface-900 border border-surface-700"
-                  >
-                    <span className="text-xs font-mono font-bold text-accent-cyan truncate">
-                      {id}
-                    </span>
-                    <input
-                      className="studio-input text-xs py-1"
-                      value={preset.name}
-                      onChange={(e) =>
-                        setDraft({
-                          ...draft,
-                          v1_presets: {
-                            ...draft.v1_presets,
-                            [id]: { ...preset, name: e.target.value },
-                          },
-                        })
-                      }
-                    />
-                    <input
-                      className="studio-input text-xs py-1 text-center font-mono"
-                      value={preset.font}
-                      onChange={(e) =>
-                        setDraft({
-                          ...draft,
-                          v1_presets: {
-                            ...draft.v1_presets,
-                            [id]: { ...preset, font: e.target.value },
-                          },
-                        })
-                      }
-                      title={t("editor.legacyFont")}
-                    />
-                    <input
-                      className="studio-input text-xs py-1 text-center font-mono"
-                      value={preset.color}
-                      onChange={(e) =>
-                        setDraft({
-                          ...draft,
-                          v1_presets: {
-                            ...draft.v1_presets,
-                            [id]: { ...preset, color: e.target.value },
-                          },
-                        })
-                      }
-                      title={t("editor.legacyTextColor")}
-                    />
-                    <input
-                      className="studio-input text-xs py-1 text-center font-mono"
-                      value={preset.bg}
-                      onChange={(e) =>
-                        setDraft({
-                          ...draft,
-                          v1_presets: {
-                            ...draft.v1_presets,
-                            [id]: { ...preset, bg: e.target.value },
-                          },
-                        })
-                      }
-                      title={t("editor.legacyBgColor")}
-                    />
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const next = { ...draft.v1_presets };
-                        delete next[id];
-                        setDraft({ ...draft, v1_presets: next });
-                      }}
-                      className="text-slate-400 hover:text-rose-400"
+                {Object.entries(draft.v1_presets).map(([id, preset]) => {
+                  const fontEntries = Object.entries(draft.legacy_style_map.fonts);
+                  const colorEntries = Object.entries(
+                    draft.legacy_style_map.text_colors
+                  );
+                  const bgEntries = Object.entries(draft.legacy_style_map.bg_colors);
+                  const baseName = (p: string) => {
+                    const parts = p.split(/[\\/]/);
+                    return parts[parts.length - 1] || p;
+                  };
+                  return (
+                    <div
+                      key={id}
+                      className="grid grid-cols-2 md:grid-cols-[80px_1.2fr_1fr_1fr_1fr_32px] items-end gap-2 p-2.5 rounded-lg bg-surface-900 border border-surface-700"
                     >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                ))}
+                      <div>
+                        <label className="text-[10px] font-medium text-slate-400 block mb-1">
+                          {t("settings.lblPresetCode")}
+                        </label>
+                        <div className="h-[32px] flex items-center text-xs font-mono font-bold text-accent-cyan truncate">
+                          {id}
+                        </div>
+                      </div>
+                      <div>
+                        <label className="text-[10px] font-medium text-slate-400 block mb-1">
+                          {t("settings.lblPresetName")}
+                        </label>
+                        <input
+                          className="studio-input text-xs py-1"
+                          value={preset.name}
+                          onChange={(e) =>
+                            setDraft({
+                              ...draft,
+                              v1_presets: {
+                                ...draft.v1_presets,
+                                [id]: { ...preset, name: e.target.value },
+                              },
+                            })
+                          }
+                        />
+                      </div>
+                      <div>
+                        <label className="text-[10px] font-medium text-slate-400 block mb-1">
+                          {t("editor.legacyFont")}
+                        </label>
+                        <select
+                          className="studio-select text-xs py-1"
+                          value={preset.font}
+                          onChange={(e) =>
+                            setDraft({
+                              ...draft,
+                              v1_presets: {
+                                ...draft.v1_presets,
+                                [id]: { ...preset, font: e.target.value },
+                              },
+                            })
+                          }
+                        >
+                          {!draft.legacy_style_map.fonts[preset.font] && (
+                            <option value={preset.font}>#{preset.font}</option>
+                          )}
+                          {fontEntries.map(([code, fontPath]) => (
+                            <option key={code} value={code}>
+                              {code} - {baseName(fontPath)}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label className="text-[10px] font-medium text-slate-400 block mb-1">
+                          {t("editor.legacyTextColor")}
+                        </label>
+                        <select
+                          className="studio-select text-xs py-1"
+                          value={preset.color}
+                          onChange={(e) =>
+                            setDraft({
+                              ...draft,
+                              v1_presets: {
+                                ...draft.v1_presets,
+                                [id]: { ...preset, color: e.target.value },
+                              },
+                            })
+                          }
+                        >
+                          {!draft.legacy_style_map.text_colors[preset.color] && (
+                            <option value={preset.color}>#{preset.color}</option>
+                          )}
+                          {colorEntries.map(([code, hex]) => (
+                            <option key={code} value={code}>
+                              {code} ({hex})
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label className="text-[10px] font-medium text-slate-400 block mb-1">
+                          {t("editor.legacyBgColor")}
+                        </label>
+                        <select
+                          className="studio-select text-xs py-1"
+                          value={preset.bg}
+                          onChange={(e) =>
+                            setDraft({
+                              ...draft,
+                              v1_presets: {
+                                ...draft.v1_presets,
+                                [id]: { ...preset, bg: e.target.value },
+                              },
+                            })
+                          }
+                        >
+                          {!draft.legacy_style_map.bg_colors[preset.bg] && (
+                            <option value={preset.bg}>#{preset.bg}</option>
+                          )}
+                          {bgEntries.map(([code, hex]) => (
+                            <option key={code} value={code}>
+                              {code} ({hex})
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const next = { ...draft.v1_presets };
+                          delete next[id];
+                          setDraft({ ...draft, v1_presets: next });
+                        }}
+                        className="h-[32px] flex items-center justify-center text-slate-400 hover:text-rose-400"
+                        title={t("batch.delete")}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  );
+                })}
               </div>
             </div>
           </>
@@ -1892,6 +2566,57 @@ export const SettingsPanel: React.FC<SettingsPanelProps> = ({
           </div>
         )}
       </div>
+
+      {/* Synced Visual Template Studio Dialog (same editor as Job Editor) */}
+      {tplModalTarget && (
+        <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full h-full max-w-[1400px] max-h-[92vh] rounded-2xl bg-surface-950 border border-surface-700 shadow-2xl flex flex-col overflow-hidden">
+            <div className="flex items-center justify-between px-4 py-3 bg-surface-900 border-b border-surface-700 shrink-0">
+              <div className="flex items-center gap-2">
+                <Palette className="w-4 h-4 text-accent-cyan" />
+                <span className="text-sm font-bold text-white">
+                  {t("editor.templateModalTitle")}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTplModalTarget(null)}
+                className="studio-btn-ghost px-2.5 py-1"
+              >
+                <X className="w-4 h-4" />
+                {t("editor.closeModal")}
+              </button>
+            </div>
+            <div className="flex-1 p-4 overflow-hidden">
+              <TemplateStudio
+                config={draft}
+                fonts={fonts}
+                initialTemplateId={tplModalTarget.templateId}
+                onSelectTemplateId={(nextId) => {
+                  if (!tplModalTarget.channelId) return;
+                  const cid = tplModalTarget.channelId;
+                  setDraft((prev) => {
+                    const ch = prev.channels[cid];
+                    if (!ch) return prev;
+                    return {
+                      ...prev,
+                      channels: {
+                        ...prev.channels,
+                        [cid]: { ...ch, default_template: nextId },
+                      },
+                    };
+                  });
+                }}
+                onSaveConfig={async (next) => {
+                  setDraft(next);
+                  await onSaveConfig(next);
+                }}
+                onNotify={onNotify}
+              />
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

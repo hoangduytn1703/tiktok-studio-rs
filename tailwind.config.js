@@ -5,17 +5,17 @@ export default {
     extend: {
       colors: {
         surface: {
-          950: "#090a0f",
-          900: "#0f111a",
-          850: "#151824",
-          800: "#1b1f2e",
-          700: "#262b3d",
-          600: "#343b52",
+          950: "rgb(var(--surface-950) / <alpha-value>)",
+          900: "rgb(var(--surface-900) / <alpha-value>)",
+          850: "rgb(var(--surface-850) / <alpha-value>)",
+          800: "rgb(var(--surface-800) / <alpha-value>)",
+          700: "rgb(var(--surface-700) / <alpha-value>)",
+          600: "rgb(var(--surface-600) / <alpha-value>)",
         },
         accent: {
-          DEFAULT: "#fe2c55",
-          hover: "#ff476c",
-          cyan: "#25f4ee",
+          DEFAULT: "rgb(var(--accent) / <alpha-value>)",
+          hover: "rgb(var(--accent-hover) / <alpha-value>)",
+          cyan: "rgb(var(--accent-cyan) / <alpha-value>)",
         },
       },
     },

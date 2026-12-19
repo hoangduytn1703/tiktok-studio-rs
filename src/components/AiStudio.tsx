@@ -540,11 +540,19 @@ export const AiStudio: React.FC<AiStudioProps> = ({
                 onChange={(e) => setSelectedChannel(e.target.value)}
               >
                 <option value="">-- None --</option>
-                {Object.entries(config.channels).map(([id, ch]) => (
-                  <option key={id} value={id}>
-                    {id} ({ch.channel_name})
-                  </option>
-                ))}
+                {Object.entries(config.channels)
+                  .sort(([idA, a], [idB, b]) => {
+                    const favDiff =
+                      Number(Boolean(b.is_favorite)) - Number(Boolean(a.is_favorite));
+                    if (favDiff !== 0) return favDiff;
+                    return idA.localeCompare(idB);
+                  })
+                  .map(([id, ch]) => (
+                    <option key={id} value={id}>
+                      {ch.is_favorite ? "[*] " : ""}
+                      {id} ({ch.channel_name})
+                    </option>
+                  ))}
               </select>
             </div>
           </div>

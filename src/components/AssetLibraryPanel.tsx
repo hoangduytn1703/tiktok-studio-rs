@@ -231,7 +231,7 @@ export const AssetLibraryPanel: React.FC<AssetLibraryPanelProps> = ({
                 key={item.id}
                 className="rounded-xl bg-surface-900 border border-surface-700/80 overflow-hidden flex flex-col hover:border-accent-cyan/50 transition-colors"
               >
-                <div className="h-32 bg-surface-950 relative flex items-center justify-center overflow-hidden">
+                <div className="keep-dark h-32 bg-black/90 relative flex items-center justify-center overflow-hidden">
                   {thumbs[item.id] ? (
                     <img
                       src={thumbs[item.id]}

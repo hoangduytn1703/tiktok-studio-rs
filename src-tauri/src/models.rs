@@ -19,6 +19,10 @@ pub struct AppConfig {
     pub schedules: Vec<ScheduledTask>,
     pub monetization: MonetizationSettings,
     pub notifications: NotificationSettings,
+    pub workspace_dir: String,
+    pub pro_mode: bool,
+    pub download_max_retries: u32,
+    pub theme: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -286,6 +290,7 @@ pub struct ChannelPreset {
     pub default_outro_video: String,
     pub watermark_text: String,
     pub default_style: LegacyStyleRef,
+    pub is_favorite: bool,
 }
 
 impl Default for ChannelPreset {
@@ -303,6 +308,7 @@ impl Default for ChannelPreset {
             default_outro_video: String::new(),
             watermark_text: String::new(),
             default_style: LegacyStyleRef::default(),
+            is_favorite: false,
         }
     }
 }
@@ -414,6 +420,7 @@ pub struct VideoTemplate {
     pub video_box: VideoBoxConfig,
     pub top_text: TextLayerConfig,
     pub bottom_text: TextLayerConfig,
+    pub bottom_same_as_top: bool,
     pub watermark: TextLayerConfig,
     pub subtitle_style: SubtitleStyleConfig,
     pub audio: AudioConfig,
@@ -525,6 +532,9 @@ impl VideoTemplate {
                 box_radius: 22,
                 box_padding_x: 34,
                 box_padding_y: 22,
+                box_fit_text: false,
+                box_border_width: 0,
+                box_border_color: "#FFFFFF".into(),
             },
             bottom_text: TextLayerConfig {
                 enabled: true,
@@ -550,7 +560,11 @@ impl VideoTemplate {
                 box_radius: 20,
                 box_padding_x: 30,
                 box_padding_y: 18,
+                box_fit_text: false,
+                box_border_width: 0,
+                box_border_color: "#FFFFFF".into(),
             },
+            bottom_same_as_top: false,
             watermark: TextLayerConfig {
                 enabled: false,
                 text: "@channel".into(),
@@ -575,11 +589,29 @@ impl VideoTemplate {
                 box_radius: 12,
                 box_padding_x: 16,
                 box_padding_y: 8,
+                box_fit_text: false,
+                box_border_width: 0,
+                box_border_color: "#FFFFFF".into(),
             },
             subtitle_style: SubtitleStyleConfig::default(),
             audio: AudioConfig::default(),
             retention: RetentionConfig::default(),
         }
+    }
+
+    pub fn sync_bottom_from_top(&mut self) {
+        if !self.bottom_same_as_top {
+            return;
+        }
+        let enabled = self.bottom_text.enabled;
+        let text = self.bottom_text.text.clone();
+        let x_pct = self.bottom_text.x_pct;
+        let y_pct = self.bottom_text.y_pct;
+        self.bottom_text = self.top_text.clone();
+        self.bottom_text.enabled = enabled;
+        self.bottom_text.text = text;
+        self.bottom_text.x_pct = x_pct;
+        self.bottom_text.y_pct = y_pct;
     }
 
     pub fn tem2_v2_card() -> Self {
@@ -759,6 +791,9 @@ pub struct TextLayerConfig {
     pub box_radius: u32,
     pub box_padding_x: u32,
     pub box_padding_y: u32,
+    pub box_fit_text: bool,
+    pub box_border_width: u32,
+    pub box_border_color: String,
 }
 
 impl Default for TextLayerConfig {
@@ -787,6 +822,9 @@ impl Default for TextLayerConfig {
             box_radius: 18,
             box_padding_x: 28,
             box_padding_y: 16,
+            box_fit_text: false,
+            box_border_width: 0,
+            box_border_color: "#FFFFFF".into(),
         }
     }
 }
@@ -794,6 +832,7 @@ impl Default for TextLayerConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SubtitleStyleConfig {
+    pub enabled: bool,
     pub font_name: String,
     pub font_size: u32,
     pub primary_color: String,
@@ -813,6 +852,7 @@ pub struct SubtitleStyleConfig {
 impl Default for SubtitleStyleConfig {
     fn default() -> Self {
         Self {
+            enabled: true,
             font_name: "Arial".into(),
             font_size: 64,
             primary_color: "#FFFFFF".into(),
@@ -884,6 +924,7 @@ impl Default for AppConfig {
                     color: "1".into(),
                     bg: "2".into(),
                 },
+                is_favorite: true,
             },
         );
         channels.insert(
@@ -905,6 +946,7 @@ impl Default for AppConfig {
                     color: "1".into(),
                     bg: "1".into(),
                 },
+                is_favorite: false,
             },
         );
         channels.insert(
@@ -926,6 +968,7 @@ impl Default for AppConfig {
                     color: "2".into(),
                     bg: "8".into(),
                 },
+                is_favorite: false,
             },
         );
 
@@ -945,6 +988,10 @@ impl Default for AppConfig {
             schedules: Vec::new(),
             monetization: MonetizationSettings::default(),
             notifications: NotificationSettings::default(),
+            workspace_dir: String::new(),
+            pro_mode: false,
+            download_max_retries: 2,
+            theme: "dark".to_string(),
         }
     }
 }
@@ -967,12 +1014,18 @@ pub struct ScheduledTask {
     pub interval_minutes: u32,
     /// Standard 5-field cron expression for "cron": "min hour dom month dow"
     pub cron_expr: String,
-    /// Action kind: "scan_watch_folders" | "run_json_folder" | "run_json_file" | "resume_queue" | "pause_queue"
+    /// Action kind: "scan_watch_folders" | "run_json_list" | "run_json_folder" | "run_json_file" | "resume_queue" | "pause_queue"
     pub action_type: String,
     /// Target path for run_json_folder or run_json_file
     pub target_path: String,
-    /// Optional template override for queued JSONs
+    /// Pre-attached list of JSON file paths for run_json_list
+    pub json_files: Vec<String>,
+    /// Optional channel preset override for queued JSONs (empty = keep JSON)
+    pub channel_override_id: String,
+    /// Optional template override for queued JSONs (empty = keep JSON)
     pub template_override_id: String,
+    /// Run queued jobs sequentially (1 worker) instead of parallel workers
+    pub sequential_mode: bool,
     pub last_run_at: Option<String>,
     pub last_status: Option<String>,
     pub run_count: u32,
@@ -993,7 +1046,10 @@ impl Default for ScheduledTask {
             cron_expr: "0 1 * * *".into(),
             action_type: "scan_watch_folders".into(),
             target_path: String::new(),
+            json_files: Vec::new(),
+            channel_override_id: String::new(),
             template_override_id: String::new(),
+            sequential_mode: false,
             last_run_at: None,
             last_status: None,
             run_count: 0,
@@ -1074,6 +1130,9 @@ pub struct RenderJob {
     pub eta_sec: Option<f64>,
     pub error: Option<String>,
     pub output_files: Vec<String>,
+    pub download_retry_count: u32,
+    pub max_download_retries: u32,
+    pub deferred_reason: Option<String>,
     pub created_at: String,
     pub finished_at: Option<String>,
 }
@@ -1116,6 +1175,9 @@ impl Default for RenderJob {
             eta_sec: None,
             error: None,
             output_files: Vec::new(),
+            download_retry_count: 0,
+            max_download_retries: 2,
+            deferred_reason: None,
             created_at: chrono::Local::now().to_rfc3339(),
             finished_at: None,
         }
@@ -1307,4 +1369,53 @@ pub struct AutopilotImportResult {
     pub zalo_chat_count: usize,
     pub telegram_found: bool,
     pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceDirsInfo {
+    pub root_dir: String,
+    pub v1_can_lam: String,
+    pub v1_da_xong: String,
+    pub v1_bi_loi: String,
+    pub v2_can_lam: String,
+    pub v2_da_xong: String,
+    pub v2_bi_loi: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceJsonEntry {
+    pub filename: String,
+    pub path: String,
+    pub version: String,
+    pub bucket: String,
+    pub title_top: String,
+    pub source_video: String,
+    pub cuts_count: usize,
+    pub size_bytes: u64,
+    pub modified_at: String,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceUploadResult {
+    pub uploaded_v1: usize,
+    pub uploaded_v2: usize,
+    pub errors: Vec<String>,
+    pub files: Vec<WorkspaceJsonEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DownloadTaskItem {
+    pub id: String,
+    pub url: String,
+    pub title: String,
+    pub status: String,
+    pub progress: f32,
+    pub speed_text: String,
+    pub output_path: Option<String>,
+    pub retry_count: u32,
+    pub max_retries: u32,
+    pub last_error: Option<String>,
+    pub quality: String,
+    pub output_dir: String,
 }

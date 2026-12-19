@@ -362,6 +362,8 @@ impl DownloadManager {
                 use tokio::io::AsyncReadExt;
                 let _ = stderr.read_to_string(&mut err_msg).await;
             }
+            // Rollback any partial/corrupt files left by the failed download attempt
+            cleanup_partial_downloads(cache_dir, &format!("src_{}", short_hash));
             return Err(anyhow!(
                 "yt-dlp download failed (exit {:?}): {}",
                 status.code(),
@@ -377,10 +379,26 @@ impl DownloadManager {
             }
         }
 
+        cleanup_partial_downloads(cache_dir, &format!("src_{}", short_hash));
         Err(anyhow!(
             "yt-dlp finished but cached video file was not found in {}",
             cache_dir.display()
         ))
+    }
+}
+
+/// Deletes any incomplete or temporary files matching a prefix after a failed download (clean rollback).
+pub fn cleanup_partial_downloads(dir: &Path, prefix: &str) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+            if name.starts_with(prefix) {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
     }
 }
 

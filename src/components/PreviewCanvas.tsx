@@ -51,6 +51,17 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
 
   const effectiveTopText = titleTop.trim() || t("preview.sampleTop");
   const effectiveBottomText = titleBottom.trim() || t("preview.sampleBottom");
+  const subtitlesVisible =
+    showSubtitles && template.subtitle_style?.enabled !== false;
+  const effectiveBottomLayer = template.bottom_same_as_top
+    ? {
+        ...template.top_text,
+        enabled: template.bottom_text.enabled,
+        text: template.bottom_text.text,
+        x_pct: template.bottom_text.x_pct,
+        y_pct: template.bottom_text.y_pct,
+      }
+    : template.bottom_text;
 
   const refreshNativePreview = async () => {
     setLoadingPng(true);
@@ -59,7 +70,7 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
         template,
         effectiveTopText,
         effectiveBottomText,
-        showSubtitles
+        subtitlesVisible
       );
       setNativePngUrl(url);
     } catch (err) {
@@ -75,7 +86,7 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
       refreshNativePreview();
     }, 180);
     return () => clearTimeout(timer);
-  }, [useNativePng, template, effectiveTopText, effectiveBottomText, showSubtitles]);
+  }, [useNativePng, template, effectiveTopText, effectiveBottomText, subtitlesVisible]);
 
   const computeSnapTargets = (target: DragTarget) => {
     const xTargets: number[] = [50, 25, 75];
@@ -328,7 +339,7 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
           height: frameHeight,
           ...bgStyle,
         }}
-        className="relative rounded-[22px] overflow-hidden border-2 border-surface-600 shadow-2xl shadow-black/70 select-none touch-none"
+        className="keep-dark relative rounded-[22px] overflow-hidden border-2 border-surface-600 shadow-2xl shadow-black/70 select-none touch-none"
       >
         {useNativePng && nativePngUrl ? (
           <img
@@ -459,6 +470,7 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
                   left: `${template.top_text.x_pct}%`,
                   top: `${template.top_text.y_pct}%`,
                   maxWidth: `${template.top_text.max_width_pct}%`,
+                  width: template.top_text.box_fit_text ? "max-content" : undefined,
                   transform: "translate(-50%, -50%)",
                   backgroundColor: template.top_text.box_enabled
                     ? hexToRgba(
@@ -466,8 +478,15 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
                         template.top_text.box_opacity
                       )
                     : "transparent",
+                  border:
+                    template.top_text.box_enabled &&
+                    (template.top_text.box_border_width || 0) > 0
+                      ? `${Math.max(1, Math.round((template.top_text.box_border_width || 0) * previewScale))}px solid ${template.top_text.box_border_color || "#FFFFFF"}`
+                      : "none",
                   borderRadius: `${Math.round(template.top_text.box_radius * previewScale)}px`,
-                  padding: `${Math.max(3, Math.round(template.top_text.box_padding_y * previewScale))}px ${Math.max(6, Math.round(template.top_text.box_padding_x * previewScale))}px`,
+                  padding: template.top_text.box_fit_text
+                    ? `${Math.max(2, Math.round(template.top_text.font_size * 0.14 * previewScale))}px ${Math.max(4, Math.round(template.top_text.font_size * 0.22 * previewScale))}px`
+                    : `${Math.max(3, Math.round(template.top_text.box_padding_y * previewScale))}px ${Math.max(6, Math.round(template.top_text.box_padding_x * previewScale))}px`,
                   color: template.top_text.text_color,
                   fontSize: `${Math.max(9, Math.round(template.top_text.font_size * previewScale))}px`,
                   lineHeight: template.top_text.line_height,
@@ -488,28 +507,36 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
               </div>
             )}
 
-            {template.bottom_text.enabled && (
+            {effectiveBottomLayer.enabled && (
               <div
                 onPointerDown={(e) => beginDrag(e, "bottom")}
                 style={{
-                  left: `${template.bottom_text.x_pct}%`,
-                  top: `${template.bottom_text.y_pct}%`,
-                  maxWidth: `${template.bottom_text.max_width_pct}%`,
+                  left: `${effectiveBottomLayer.x_pct}%`,
+                  top: `${effectiveBottomLayer.y_pct}%`,
+                  maxWidth: `${effectiveBottomLayer.max_width_pct}%`,
+                  width: effectiveBottomLayer.box_fit_text ? "max-content" : undefined,
                   transform: "translate(-50%, -50%)",
-                  backgroundColor: template.bottom_text.box_enabled
+                  backgroundColor: effectiveBottomLayer.box_enabled
                     ? hexToRgba(
-                        template.bottom_text.box_color,
-                        template.bottom_text.box_opacity
+                        effectiveBottomLayer.box_color,
+                        effectiveBottomLayer.box_opacity
                       )
                     : "transparent",
-                  borderRadius: `${Math.round(template.bottom_text.box_radius * previewScale)}px`,
-                  padding: `${Math.max(3, Math.round(template.bottom_text.box_padding_y * previewScale))}px ${Math.max(6, Math.round(template.bottom_text.box_padding_x * previewScale))}px`,
-                  color: template.bottom_text.text_color,
-                  fontSize: `${Math.max(8, Math.round(template.bottom_text.font_size * previewScale))}px`,
-                  lineHeight: template.bottom_text.line_height,
-                  textAlign: template.bottom_text.align as "left" | "center" | "right",
-                  textShadow: template.bottom_text.shadow_enabled
-                    ? `1px 1px 2px ${template.bottom_text.shadow_color}`
+                  border:
+                    effectiveBottomLayer.box_enabled &&
+                    (effectiveBottomLayer.box_border_width || 0) > 0
+                      ? `${Math.max(1, Math.round((effectiveBottomLayer.box_border_width || 0) * previewScale))}px solid ${effectiveBottomLayer.box_border_color || "#FFFFFF"}`
+                      : "none",
+                  borderRadius: `${Math.round(effectiveBottomLayer.box_radius * previewScale)}px`,
+                  padding: effectiveBottomLayer.box_fit_text
+                    ? `${Math.max(2, Math.round(effectiveBottomLayer.font_size * 0.14 * previewScale))}px ${Math.max(4, Math.round(effectiveBottomLayer.font_size * 0.22 * previewScale))}px`
+                    : `${Math.max(3, Math.round(effectiveBottomLayer.box_padding_y * previewScale))}px ${Math.max(6, Math.round(effectiveBottomLayer.box_padding_x * previewScale))}px`,
+                  color: effectiveBottomLayer.text_color,
+                  fontSize: `${Math.max(8, Math.round(effectiveBottomLayer.font_size * previewScale))}px`,
+                  lineHeight: effectiveBottomLayer.line_height,
+                  textAlign: effectiveBottomLayer.align as "left" | "center" | "right",
+                  textShadow: effectiveBottomLayer.shadow_enabled
+                    ? `1px 1px 2px ${effectiveBottomLayer.shadow_color}`
                     : "none",
                 }}
                 className={`absolute z-20 font-bold break-words ${
@@ -518,7 +545,7 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
                     : ""
                 }`}
               >
-                {template.bottom_text.uppercase
+                {effectiveBottomLayer.uppercase
                   ? effectiveBottomText.toUpperCase()
                   : effectiveBottomText}
               </div>
@@ -544,7 +571,7 @@ export const PreviewCanvas: React.FC<PreviewCanvasProps> = ({
               </div>
             )}
 
-            {showSubtitles && (
+            {subtitlesVisible && (
               <div
                 onPointerDown={(e) => beginDrag(e, "sub")}
                 style={{

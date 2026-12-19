@@ -383,8 +383,14 @@ pub fn draw_text_layer(
     let ch = img.height() as f32;
     let font_size = (layer.font_size * scale_factor).max(10.0);
     let scale = PxScale::from(font_size);
-    let pad_x = layer.box_padding_x as f32 * scale_factor;
-    let pad_y = layer.box_padding_y as f32 * scale_factor;
+    let (pad_x, pad_y) = if layer.box_fit_text {
+        ((font_size * 0.22).max(6.0), (font_size * 0.14).max(4.0))
+    } else {
+        (
+            layer.box_padding_x as f32 * scale_factor,
+            layer.box_padding_y as f32 * scale_factor,
+        )
+    };
     let max_box_w = (cw * (layer.max_width_pct / 100.0)).max(60.0);
     let max_text_w = (max_box_w - pad_x * 2.0).max(40.0);
 
@@ -420,19 +426,25 @@ pub fn draw_text_layer(
     let box_x = (center_x - box_w * 0.5).clamp(4.0, (cw - box_w - 4.0).max(4.0));
     let box_y = (center_y - box_h * 0.5).clamp(4.0, (ch - box_h - 4.0).max(4.0));
 
-    // Background pill/card
+    // Background pill/card + optional frame border
     if layer.box_enabled {
         let box_alpha = (layer.box_opacity.clamp(0.0, 1.0) * 255.0) as u8;
         let box_rgba = parse_hex_color(&layer.box_color, Some(box_alpha));
-        draw_rounded_rect(
-            img,
-            box_x,
-            box_y,
-            box_w,
-            box_h,
-            layer.box_radius as f32 * scale_factor,
-            box_rgba,
-        );
+        let box_rad = layer.box_radius as f32 * scale_factor;
+        draw_rounded_rect(img, box_x, box_y, box_w, box_h, box_rad, box_rgba);
+        if layer.box_border_width > 0 {
+            let border_rgba = parse_hex_color(&layer.box_border_color, Some(255));
+            draw_rounded_border(
+                img,
+                box_x,
+                box_y,
+                box_w,
+                box_h,
+                box_rad,
+                layer.box_border_width as f32 * scale_factor,
+                border_rgba,
+            );
+        }
     }
 
     let text_color = parse_hex_color(&layer.text_color, None);
@@ -720,47 +732,52 @@ pub fn render_live_preview_data_url(
         title_bottom
     };
 
+    let mut synced_tpl = template.clone();
+    synced_tpl.sync_bottom_from_top();
     draw_text_layer(
         &mut canvas,
-        &template.top_text,
+        &synced_tpl.top_text,
         Some(top_preview),
         config,
         scale_factor,
     )?;
     draw_text_layer(
         &mut canvas,
-        &template.bottom_text,
+        &synced_tpl.bottom_text,
         Some(bot_preview),
         config,
         scale_factor,
     )?;
-    draw_text_layer(&mut canvas, &template.watermark, None, config, scale_factor)?;
+    draw_text_layer(&mut canvas, &synced_tpl.watermark, None, config, scale_factor)?;
 
-    if show_sample_sub {
+    if show_sample_sub && synced_tpl.subtitle_style.enabled {
         let sub_layer = TextLayerConfig {
             enabled: true,
             text: "AUTO SUBTITLE PREVIEW".into(),
             x_pct: 50.0,
-            y_pct: template.subtitle_style.y_pct,
+            y_pct: synced_tpl.subtitle_style.y_pct,
             max_width_pct: 86.0,
-            font_path: template.top_text.font_path.clone(),
-            font_size: template.subtitle_style.font_size as f32,
-            uppercase: template.subtitle_style.uppercase,
+            font_path: synced_tpl.top_text.font_path.clone(),
+            font_size: synced_tpl.subtitle_style.font_size as f32,
+            uppercase: synced_tpl.subtitle_style.uppercase,
             align: "center".into(),
             line_height: 1.15,
-            text_color: template.subtitle_style.highlight_color.clone(),
-            stroke_width: template.subtitle_style.outline_width,
-            stroke_color: template.subtitle_style.outline_color.clone(),
+            text_color: synced_tpl.subtitle_style.highlight_color.clone(),
+            stroke_width: synced_tpl.subtitle_style.outline_width,
+            stroke_color: synced_tpl.subtitle_style.outline_color.clone(),
             shadow_enabled: true,
             shadow_color: "#000000".into(),
             shadow_offset_x: 2,
             shadow_offset_y: 2,
-            box_enabled: template.subtitle_style.back_opacity > 0.05,
-            box_color: template.subtitle_style.back_color.clone(),
-            box_opacity: template.subtitle_style.back_opacity,
+            box_enabled: synced_tpl.subtitle_style.back_opacity > 0.05,
+            box_color: synced_tpl.subtitle_style.back_color.clone(),
+            box_opacity: synced_tpl.subtitle_style.back_opacity,
             box_radius: 12,
             box_padding_x: 16,
             box_padding_y: 8,
+            box_fit_text: false,
+            box_border_width: 0,
+            box_border_color: "#FFFFFF".into(),
         };
         let _ = draw_text_layer(&mut canvas, &sub_layer, None, config, scale_factor);
     }

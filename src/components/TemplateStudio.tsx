@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
   Copy,
@@ -25,8 +25,51 @@ import { PreviewCanvas } from "./PreviewCanvas";
 interface TemplateStudioProps {
   config: AppConfig;
   fonts: FontEntry[];
+  initialTemplateId?: string;
+  initialSampleTop?: string;
+  initialSampleBottom?: string;
+  onSelectTemplateId?: (id: string) => void;
   onSaveConfig: (next: AppConfig) => Promise<void>;
   onNotify: (msg: string, isError?: boolean) => void;
+}
+
+const ToggleSwitch: React.FC<{
+  checked: boolean;
+  onChange: (next: boolean) => void;
+  disabled?: boolean;
+}> = ({ checked, onChange, disabled }) => (
+  <button
+    type="button"
+    role="switch"
+    aria-checked={checked}
+    disabled={disabled}
+    onClick={() => onChange(!checked)}
+    className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors ${
+      checked
+        ? "bg-accent border-accent"
+        : "bg-surface-800 border-surface-600"
+    } ${disabled ? "opacity-50 cursor-not-allowed" : "cursor-pointer"}`}
+  >
+    <span
+      className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow transition-transform ${
+        checked ? "translate-x-4" : "translate-x-0.5"
+      }`}
+    />
+  </button>
+);
+
+function mirrorBottomFromTop(tpl: VideoTemplate): VideoTemplate {
+  if (!tpl.bottom_same_as_top) return tpl;
+  const next = structuredClone(tpl);
+  const { enabled, text, x_pct, y_pct } = next.bottom_text;
+  next.bottom_text = {
+    ...structuredClone(next.top_text),
+    enabled,
+    text,
+    x_pct,
+    y_pct,
+  };
+  return next;
 }
 
 type InspectorTab =
@@ -42,17 +85,35 @@ type InspectorTab =
 export const TemplateStudio: React.FC<TemplateStudioProps> = ({
   config,
   fonts,
+  initialTemplateId,
+  initialSampleTop,
+  initialSampleBottom,
+  onSelectTemplateId,
   onSaveConfig,
   onNotify,
 }) => {
   const { t } = useI18n();
   const templateKeys = Object.keys(config.templates);
-  const [selectedId, setSelectedId] = useState<string>(templateKeys[0] || "v1_classic");
+  const [selectedId, setSelectedId] = useState<string>(
+    (initialTemplateId && config.templates[initialTemplateId]
+      ? initialTemplateId
+      : templateKeys[0]) || "v1_classic"
+  );
   const [tab, setTab] = useState<InspectorTab>("video");
-  const [sampleTop, setSampleTop] = useState("");
-  const [sampleBottom, setSampleBottom] = useState("");
+  const [sampleTop, setSampleTop] = useState(initialSampleTop || "");
+  const [sampleBottom, setSampleBottom] = useState(initialSampleBottom || "");
   const [draftConfig, setDraftConfig] = useState<AppConfig>(config);
   const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    setDraftConfig(config);
+  }, [config]);
+
+  useEffect(() => {
+    if (initialTemplateId && config.templates[initialTemplateId]) {
+      setSelectedId(initialTemplateId);
+    }
+  }, [initialTemplateId, config.templates]);
 
   const tpl: VideoTemplate =
     draftConfig.templates[selectedId] || Object.values(draftConfig.templates)[0];
@@ -99,6 +160,7 @@ export const TemplateStudio: React.FC<TemplateStudioProps> = ({
     setSaving(true);
     try {
       await onSaveConfig(draftConfig);
+      onSelectTemplateId?.(selectedId);
       onNotify(t("templates.savedMsg"));
     } catch (err) {
       onNotify(`${t("templates.saveFailed")}: ${String(err)}`, true);
@@ -135,15 +197,57 @@ export const TemplateStudio: React.FC<TemplateStudioProps> = ({
   const renderTextLayerControls = (
     layerKey: "top_text" | "bottom_text" | "watermark"
   ) => {
-    const layer: TextLayerConfig = tpl[layerKey];
+    const isBottom = layerKey === "bottom_text";
+    const isMirroredFromTop = isBottom && Boolean(tpl.bottom_same_as_top);
+    const layer: TextLayerConfig = isMirroredFromTop
+      ? {
+          ...tpl.top_text,
+          enabled: tpl.bottom_text.enabled,
+          text: tpl.bottom_text.text,
+          x_pct: tpl.bottom_text.x_pct,
+          y_pct: tpl.bottom_text.y_pct,
+        }
+      : tpl[layerKey];
+
     const patchLayer = (patch: Partial<TextLayerConfig>) => {
       const next = structuredClone(tpl);
       next[layerKey] = { ...next[layerKey], ...patch };
-      updateTemplate(next);
+      updateTemplate(
+        layerKey === "top_text" && next.bottom_same_as_top
+          ? mirrorBottomFromTop(next)
+          : next
+      );
     };
+
+    const fitTextOn = Boolean(layer.box_fit_text);
+    const boxBorderWidth = layer.box_border_width ?? 0;
+    const boxBorderColor = layer.box_border_color || "#FFFFFF";
 
     return (
       <div className="space-y-3">
+        {/* Bottom Banner: "Same as Top Banner" Switch Button */}
+        {isBottom && (
+          <div className="flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl bg-surface-900 border border-accent-cyan/40">
+            <div>
+              <div className="text-xs font-semibold text-white">
+                {t("templates.sameAsTopBanner")}
+              </div>
+              <div className="text-[11px] text-slate-400">
+                {t("templates.sameAsTopBannerHint")}
+              </div>
+            </div>
+            <ToggleSwitch
+              checked={Boolean(tpl.bottom_same_as_top)}
+              onChange={(checked) => {
+                const next = structuredClone(tpl);
+                next.bottom_same_as_top = checked;
+                updateTemplate(checked ? mirrorBottomFromTop(next) : next);
+              }}
+            />
+          </div>
+        )}
+
+        {/* Always-active layer enable & position controls */}
         <div className="flex flex-wrap items-center justify-between gap-2">
           <label className="flex items-center gap-2 text-xs font-medium text-slate-200 cursor-pointer">
             <input
@@ -154,98 +258,45 @@ export const TemplateStudio: React.FC<TemplateStudioProps> = ({
             />
             {t("templates.enableLayer")}
           </label>
-          <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={layer.uppercase}
-              onChange={(e) => patchLayer({ uppercase: e.target.checked })}
-              className="accent-accent"
-            />
-            {t("templates.uppercase")}
-          </label>
-          <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={layer.shadow_enabled}
-              onChange={(e) => patchLayer({ shadow_enabled: e.target.checked })}
-              className="accent-accent"
-            />
-            {t("templates.dropShadow")}
-          </label>
-          <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={layer.box_enabled}
-              onChange={(e) => patchLayer({ box_enabled: e.target.checked })}
-              className="accent-accent"
-            />
-            {t("templates.pillBox")}
-          </label>
-        </div>
-
-        {layerKey === "watermark" && (
-          <div>
-            <label className="text-[11px] text-slate-400 block mb-1">
-              {t("templates.watermarkText")}
+          <div
+            className={`flex flex-wrap items-center gap-3 ${
+              isMirroredFromTop ? "opacity-45 pointer-events-none select-none" : ""
+            }`}
+          >
+            <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={layer.uppercase}
+                disabled={isMirroredFromTop}
+                onChange={(e) => patchLayer({ uppercase: e.target.checked })}
+                className="accent-accent"
+              />
+              {t("templates.uppercase")}
             </label>
-            <input
-              className="studio-input"
-              value={layer.text}
-              onChange={(e) => patchLayer({ text: e.target.value })}
-              placeholder="@channel"
-            />
-          </div>
-        )}
-
-        <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
-          <div className="col-span-2 md:col-span-1">
-            <label className="text-[11px] text-slate-400 block mb-1">
-              {t("templates.fontFile")}
+            <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={layer.shadow_enabled}
+                disabled={isMirroredFromTop}
+                onChange={(e) => patchLayer({ shadow_enabled: e.target.checked })}
+                className="accent-accent"
+              />
+              {t("templates.dropShadow")}
             </label>
-            <select
-              className="studio-select text-xs"
-              value={layer.font_path}
-              onChange={(e) => patchLayer({ font_path: e.target.value })}
-            >
-              <option value={layer.font_path}>{layer.font_path}</option>
-              {fonts.map((f) => (
-                <option key={f.path} value={f.filename}>
-                  {f.name} ({f.source})
-                </option>
-              ))}
-            </select>
-          </div>
-          <div>
-            <label className="text-[11px] text-slate-400 block mb-1">
-              {t("templates.fontSize")} ({layer.font_size}px)
+            <label className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={layer.box_enabled}
+                disabled={isMirroredFromTop}
+                onChange={(e) => patchLayer({ box_enabled: e.target.checked })}
+                className="accent-accent"
+              />
+              {t("templates.pillBox")}
             </label>
-            <input
-              type="range"
-              min={18}
-              max={110}
-              value={layer.font_size}
-              onChange={(e) =>
-                patchLayer({ font_size: parseFloat(e.target.value) })
-              }
-              className="w-full accent-accent"
-            />
-          </div>
-          <div>
-            <label className="text-[11px] text-slate-400 block mb-1">
-              {t("templates.align")}
-            </label>
-            <select
-              className="studio-select text-xs"
-              value={layer.align}
-              onChange={(e) => patchLayer({ align: e.target.value })}
-            >
-              <option value="center">{t("templates.alignCenter")}</option>
-              <option value="left">{t("templates.alignLeft")}</option>
-              <option value="right">{t("templates.alignRight")}</option>
-            </select>
           </div>
         </div>
 
+        {/* Position X / Y (always editable even when bottom mirrors top style) */}
         <div className="grid grid-cols-3 gap-3">
           <div>
             <label className="text-[11px] text-slate-400 block mb-1">
@@ -275,7 +326,7 @@ export const TemplateStudio: React.FC<TemplateStudioProps> = ({
               className="w-full accent-accent-cyan"
             />
           </div>
-          <div>
+          <div className={isMirroredFromTop ? "opacity-45 pointer-events-none select-none" : ""}>
             <label className="text-[11px] text-slate-400 block mb-1">
               {t("templates.maxWidth")} ({layer.max_width_pct}%)
             </label>
@@ -283,6 +334,7 @@ export const TemplateStudio: React.FC<TemplateStudioProps> = ({
               type="range"
               min={30}
               max={98}
+              disabled={isMirroredFromTop}
               value={layer.max_width_pct}
               onChange={(e) =>
                 patchLayer({ max_width_pct: parseFloat(e.target.value) })
@@ -292,130 +344,296 @@ export const TemplateStudio: React.FC<TemplateStudioProps> = ({
           </div>
         </div>
 
-        <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+        {layerKey === "watermark" && (
           <div>
             <label className="text-[11px] text-slate-400 block mb-1">
-              {t("templates.textColor")}
-            </label>
-            <div className="flex items-center gap-1.5">
-              <input
-                type="color"
-                value={layer.text_color}
-                onChange={(e) => patchLayer({ text_color: e.target.value })}
-                className="w-8 h-8 rounded bg-transparent cursor-pointer"
-              />
-              <input
-                className="studio-input text-xs font-mono"
-                value={layer.text_color}
-                onChange={(e) => patchLayer({ text_color: e.target.value })}
-              />
-            </div>
-          </div>
-          <div>
-            <label className="text-[11px] text-slate-400 block mb-1">
-              {t("templates.strokeColor")}
-            </label>
-            <div className="flex items-center gap-1.5">
-              <input
-                type="color"
-                value={layer.stroke_color}
-                onChange={(e) => patchLayer({ stroke_color: e.target.value })}
-                className="w-8 h-8 rounded bg-transparent cursor-pointer"
-              />
-              <input
-                type="number"
-                step={0.5}
-                min={0}
-                max={10}
-                className="studio-input text-xs"
-                value={layer.stroke_width}
-                onChange={(e) =>
-                  patchLayer({ stroke_width: parseFloat(e.target.value) || 0 })
-                }
-              />
-            </div>
-          </div>
-          <div>
-            <label className="text-[11px] text-slate-400 block mb-1">
-              {t("templates.boxColor")}
-            </label>
-            <div className="flex items-center gap-1.5">
-              <input
-                type="color"
-                value={layer.box_color}
-                onChange={(e) => patchLayer({ box_color: e.target.value })}
-                className="w-8 h-8 rounded bg-transparent cursor-pointer"
-              />
-              <input
-                className="studio-input text-xs font-mono"
-                value={layer.box_color}
-                onChange={(e) => patchLayer({ box_color: e.target.value })}
-              />
-            </div>
-          </div>
-          <div>
-            <label className="text-[11px] text-slate-400 block mb-1">
-              {t("templates.boxOpacity")} ({Math.round(layer.box_opacity * 100)}%)
+              {t("templates.watermarkText")}
             </label>
             <input
-              type="range"
-              min={0}
-              max={1}
-              step={0.02}
-              value={layer.box_opacity}
-              onChange={(e) =>
-                patchLayer({ box_opacity: parseFloat(e.target.value) })
-              }
-              className="w-full accent-accent"
+              className="studio-input"
+              value={layer.text}
+              onChange={(e) => patchLayer({ text: e.target.value })}
+              placeholder="@channel"
             />
           </div>
-        </div>
+        )}
 
-        <div className="grid grid-cols-3 gap-3">
-          <div>
-            <label className="text-[11px] text-slate-400 block mb-1">
-              {t("templates.boxRadius")} ({layer.box_radius}px)
-            </label>
-            <input
-              type="range"
-              min={0}
-              max={60}
-              value={layer.box_radius}
-              onChange={(e) =>
-                patchLayer({ box_radius: parseInt(e.target.value, 10) })
-              }
-              className="w-full accent-accent"
-            />
+        {/* Style & Box Controls (automatically disabled when Bottom mirrors Top) */}
+        <div
+          className={`space-y-3 ${
+            isMirroredFromTop ? "opacity-45 pointer-events-none select-none" : ""
+          }`}
+        >
+          <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
+            <div className="col-span-2 md:col-span-1">
+              <label className="text-[11px] text-slate-400 block mb-1">
+                {t("templates.fontFile")}
+              </label>
+              <select
+                className="studio-select text-xs"
+                disabled={isMirroredFromTop}
+                value={layer.font_path}
+                onChange={(e) => patchLayer({ font_path: e.target.value })}
+              >
+                <option value={layer.font_path}>{layer.font_path}</option>
+                {fonts.map((f) => (
+                  <option key={f.path} value={f.filename}>
+                    {f.name} ({f.source})
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label className="text-[11px] text-slate-400 block mb-1">
+                {t("templates.fontSize")} ({layer.font_size}px)
+              </label>
+              <input
+                type="range"
+                min={18}
+                max={110}
+                disabled={isMirroredFromTop}
+                value={layer.font_size}
+                onChange={(e) =>
+                  patchLayer({ font_size: parseFloat(e.target.value) })
+                }
+                className="w-full accent-accent"
+              />
+            </div>
+            <div>
+              <label className="text-[11px] text-slate-400 block mb-1">
+                {t("templates.align")}
+              </label>
+              <select
+                className="studio-select text-xs"
+                disabled={isMirroredFromTop}
+                value={layer.align}
+                onChange={(e) => patchLayer({ align: e.target.value })}
+              >
+                <option value="center">{t("templates.alignCenter")}</option>
+                <option value="left">{t("templates.alignLeft")}</option>
+                <option value="right">{t("templates.alignRight")}</option>
+              </select>
+            </div>
           </div>
-          <div>
-            <label className="text-[11px] text-slate-400 block mb-1">
-              {t("templates.padX")} ({layer.box_padding_x}px)
-            </label>
-            <input
-              type="range"
-              min={6}
-              max={80}
-              value={layer.box_padding_x}
-              onChange={(e) =>
-                patchLayer({ box_padding_x: parseInt(e.target.value, 10) })
-              }
-              className="w-full accent-accent"
-            />
+
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+            <div>
+              <label className="text-[11px] text-slate-400 block mb-1">
+                {t("templates.textColor")}
+              </label>
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="color"
+                  disabled={isMirroredFromTop}
+                  value={layer.text_color}
+                  onChange={(e) => patchLayer({ text_color: e.target.value })}
+                  className="w-8 h-8 rounded bg-transparent cursor-pointer"
+                />
+                <input
+                  className="studio-input text-xs font-mono"
+                  disabled={isMirroredFromTop}
+                  value={layer.text_color}
+                  onChange={(e) => patchLayer({ text_color: e.target.value })}
+                />
+              </div>
+            </div>
+            <div>
+              <label className="text-[11px] text-slate-400 block mb-1">
+                {t("templates.strokeColor")}
+              </label>
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="color"
+                  disabled={isMirroredFromTop}
+                  value={layer.stroke_color}
+                  onChange={(e) => patchLayer({ stroke_color: e.target.value })}
+                  className="w-8 h-8 rounded bg-transparent cursor-pointer"
+                />
+                <input
+                  type="number"
+                  step={0.5}
+                  min={0}
+                  max={10}
+                  disabled={isMirroredFromTop}
+                  className="studio-input text-xs"
+                  value={layer.stroke_width}
+                  onChange={(e) =>
+                    patchLayer({ stroke_width: parseFloat(e.target.value) || 0 })
+                  }
+                />
+              </div>
+            </div>
+            <div>
+              <label className="text-[11px] text-slate-400 block mb-1">
+                {t("templates.boxColor")}
+              </label>
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="color"
+                  disabled={isMirroredFromTop}
+                  value={layer.box_color}
+                  onChange={(e) => patchLayer({ box_color: e.target.value })}
+                  className="w-8 h-8 rounded bg-transparent cursor-pointer"
+                />
+                <input
+                  className="studio-input text-xs font-mono"
+                  disabled={isMirroredFromTop}
+                  value={layer.box_color}
+                  onChange={(e) => patchLayer({ box_color: e.target.value })}
+                />
+              </div>
+            </div>
+            <div>
+              <label className="text-[11px] text-slate-400 block mb-1">
+                {t("templates.boxOpacity")} ({Math.round(layer.box_opacity * 100)}%)
+              </label>
+              <input
+                type="range"
+                min={0}
+                max={1}
+                step={0.02}
+                disabled={isMirroredFromTop}
+                value={layer.box_opacity}
+                onChange={(e) =>
+                  patchLayer({ box_opacity: parseFloat(e.target.value) })
+                }
+                className="w-full accent-accent"
+              />
+            </div>
           </div>
-          <div>
-            <label className="text-[11px] text-slate-400 block mb-1">
-              {t("templates.padY")} ({layer.box_padding_y}px)
-            </label>
-            <input
-              type="range"
-              min={4}
-              max={60}
-              value={layer.box_padding_y}
-              onChange={(e) =>
-                patchLayer({ box_padding_y: parseInt(e.target.value, 10) })
-              }
-              className="w-full accent-accent"
-            />
+
+          {/* Box Frame Section: Fit-Text Switch + Box Border Color/Width + Radius & Padding */}
+          <div className="p-3 rounded-xl bg-surface-900/70 border border-surface-700/80 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3 pb-2 border-b border-surface-700/70">
+              <div className="flex items-center gap-2.5">
+                <ToggleSwitch
+                  checked={fitTextOn}
+                  disabled={isMirroredFromTop}
+                  onChange={(checked) => patchLayer({ box_fit_text: checked })}
+                />
+                <div>
+                  <div className="text-xs font-semibold text-white">
+                    {t("templates.boxFitText")}
+                  </div>
+                  <div className="text-[10px] text-slate-400">
+                    {t("templates.boxFitTextHint")}
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-3">
+                <div>
+                  <label className="text-[10px] text-slate-400 block mb-0.5">
+                    {t("templates.boxBorderColor")}
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="color"
+                      disabled={isMirroredFromTop}
+                      value={boxBorderColor}
+                      onChange={(e) =>
+                        patchLayer({
+                          box_border_color: e.target.value,
+                          box_border_width:
+                            boxBorderWidth === 0 ? 2 : boxBorderWidth,
+                        })
+                      }
+                      className="w-7 h-7 rounded bg-transparent cursor-pointer"
+                    />
+                    <input
+                      className="studio-input text-xs font-mono w-24 py-1"
+                      disabled={isMirroredFromTop}
+                      value={boxBorderColor}
+                      onChange={(e) =>
+                        patchLayer({
+                          box_border_color: e.target.value,
+                          box_border_width:
+                            boxBorderWidth === 0 ? 2 : boxBorderWidth,
+                        })
+                      }
+                    />
+                  </div>
+                </div>
+                <div className="w-32">
+                  <label className="text-[10px] text-slate-400 block mb-0.5">
+                    {t("templates.boxBorderWidth")} ({boxBorderWidth}px)
+                  </label>
+                  <input
+                    type="range"
+                    min={0}
+                    max={10}
+                    step={1}
+                    disabled={isMirroredFromTop}
+                    value={boxBorderWidth}
+                    onChange={(e) =>
+                      patchLayer({
+                        box_border_width: parseInt(e.target.value, 10) || 0,
+                      })
+                    }
+                    className="w-full accent-accent-cyan"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-3 gap-3">
+              <div>
+                <label className="text-[11px] text-slate-400 block mb-1">
+                  {t("templates.boxRadius")} ({layer.box_radius}px)
+                </label>
+                <input
+                  type="range"
+                  min={0}
+                  max={60}
+                  disabled={isMirroredFromTop}
+                  value={layer.box_radius}
+                  onChange={(e) =>
+                    patchLayer({ box_radius: parseInt(e.target.value, 10) })
+                  }
+                  className="w-full accent-accent"
+                />
+              </div>
+              <div
+                className={
+                  fitTextOn ? "opacity-40 pointer-events-none select-none" : ""
+                }
+              >
+                <label className="text-[11px] text-slate-400 block mb-1">
+                  {t("templates.padX")} ({layer.box_padding_x}px)
+                </label>
+                <input
+                  type="range"
+                  min={6}
+                  max={80}
+                  disabled={isMirroredFromTop || fitTextOn}
+                  value={layer.box_padding_x}
+                  onChange={(e) =>
+                    patchLayer({ box_padding_x: parseInt(e.target.value, 10) })
+                  }
+                  className="w-full accent-accent"
+                />
+              </div>
+              <div
+                className={
+                  fitTextOn ? "opacity-40 pointer-events-none select-none" : ""
+                }
+              >
+                <label className="text-[11px] text-slate-400 block mb-1">
+                  {t("templates.padY")} ({layer.box_padding_y}px)
+                </label>
+                <input
+                  type="range"
+                  min={4}
+                  max={60}
+                  disabled={isMirroredFromTop || fitTextOn}
+                  value={layer.box_padding_y}
+                  onChange={(e) =>
+                    patchLayer({ box_padding_y: parseInt(e.target.value, 10) })
+                  }
+                  className="w-full accent-accent"
+                />
+              </div>
+            </div>
           </div>
         </div>
       </div>
@@ -1053,11 +1271,35 @@ export const TemplateStudio: React.FC<TemplateStudioProps> = ({
         {tab === "sub" && (
           <div className="space-y-4">
             <div className="space-y-3">
-              <div className="flex items-center gap-2 text-xs font-semibold text-slate-300">
-                <Type className="w-3.5 h-3.5 text-accent-cyan" />
-                {t("templates.subStyleHeader")}
+              <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-surface-900 border border-surface-700">
+                <div className="flex items-center gap-2 text-xs font-semibold text-white">
+                  <Type className="w-3.5 h-3.5 text-accent-cyan" />
+                  {t("templates.subStyleHeader")}
+                </div>
+                <div className="flex items-center gap-2">
+                  <span className="text-[11px] text-slate-400">
+                    {tpl.subtitle_style.enabled !== false
+                      ? t("templates.subVisible")
+                      : t("templates.subHidden")}
+                  </span>
+                  <ToggleSwitch
+                    checked={tpl.subtitle_style.enabled !== false}
+                    onChange={(checked) => {
+                      const next = structuredClone(tpl);
+                      next.subtitle_style.enabled = checked;
+                      updateTemplate(next);
+                    }}
+                  />
+                </div>
               </div>
 
+              <div
+                className={`space-y-3 ${
+                  tpl.subtitle_style.enabled === false
+                    ? "opacity-45 pointer-events-none select-none"
+                    : ""
+                }`}
+              >
               <div className="flex flex-wrap gap-4">
                 <label className="flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
                   <input
@@ -1217,6 +1459,7 @@ export const TemplateStudio: React.FC<TemplateStudioProps> = ({
                     className="w-full h-8 rounded bg-transparent cursor-pointer"
                   />
                 </div>
+              </div>
               </div>
             </div>
 
@@ -1664,8 +1907,12 @@ export const TemplateStudio: React.FC<TemplateStudioProps> = ({
           template={tpl}
           titleTop={sampleTop}
           titleBottom={sampleBottom}
-          showSubtitles={true}
-          onChangeTemplate={updateTemplate}
+          showSubtitles={tpl.subtitle_style.enabled !== false}
+          onChangeTemplate={(updated) => {
+            updateTemplate(
+              updated.bottom_same_as_top ? mirrorBottomFromTop(updated) : updated
+            );
+          }}
         />
         <div className="w-full space-y-1.5 pt-2 border-t border-surface-700">
           <input

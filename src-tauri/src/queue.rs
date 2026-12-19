@@ -5,6 +5,7 @@ use crate::models::*;
 use crate::notifier;
 use crate::render::{extract_segment_audio, render_clip_file};
 use crate::whisper::{transcribe_audio, write_styled_ass};
+use crate::workspace;
 use anyhow::{anyhow, Result};
 use parking_lot::RwLock;
 use std::collections::{HashMap, HashSet};
@@ -20,8 +21,10 @@ pub struct QueueEngine {
     pub download_mgr: Arc<DownloadManager>,
     pub active_workers: Arc<AtomicUsize>,
     pub is_paused: Arc<AtomicBool>,
+    pub sequential_mode: Arc<AtomicBool>,
     pub watcher_running: Arc<AtomicBool>,
     pub seen_watch_files: RwLock<HashSet<String>>,
+    pub retry_cooldowns: RwLock<HashMap<String, std::time::Instant>>,
 }
 
 impl Default for QueueEngine {
@@ -33,8 +36,10 @@ impl Default for QueueEngine {
             download_mgr: Arc::new(DownloadManager::default()),
             active_workers: Arc::new(AtomicUsize::new(0)),
             is_paused: Arc::new(AtomicBool::new(false)),
+            sequential_mode: Arc::new(AtomicBool::new(false)),
             watcher_running: Arc::new(AtomicBool::new(false)),
             seen_watch_files: RwLock::new(HashSet::new()),
+            retry_cooldowns: RwLock::new(HashMap::new()),
         }
     }
 }
@@ -333,7 +338,11 @@ pub fn spawn_queue_dispatcher(
                 continue;
             }
 
-            let max_workers = config_state.read().hardware.max_workers.clamp(1, 16);
+            let max_workers = if engine.sequential_mode.load(Ordering::Relaxed) {
+                1
+            } else {
+                config_state.read().hardware.max_workers.clamp(1, 16)
+            };
             let active = engine.active_workers.load(Ordering::Relaxed);
             if active >= max_workers {
                 continue;
@@ -341,9 +350,35 @@ pub fn spawn_queue_dispatcher(
 
             let next_job_id = {
                 let mut jobs = engine.jobs.write();
-                if let Some(job) = jobs.iter_mut().find(|j| j.status == JobStatus::Pending) {
+                let now_inst = std::time::Instant::now();
+                let cooldowns = engine.retry_cooldowns.read();
+
+                // Strictly prioritize fresh jobs (download_retry_count == 0) first;
+                // deferred rollback retries only run after all fresh links have started/finished.
+                let fresh_pos = jobs
+                    .iter()
+                    .position(|j| j.status == JobStatus::Pending && j.download_retry_count == 0);
+                let chosen_pos = fresh_pos.or_else(|| {
+                    jobs.iter().position(|j| {
+                        j.status == JobStatus::Pending
+                            && cooldowns
+                                .get(&j.id)
+                                .map(|until| now_inst >= *until)
+                                .unwrap_or(true)
+                    })
+                });
+
+                if let Some(pos) = chosen_pos {
+                    let job = &mut jobs[pos];
                     job.status = JobStatus::Downloading;
-                    job.stage = "Starting...".into();
+                    job.stage = if job.download_retry_count > 0 {
+                        format!(
+                            "Retrying download ({}/{})...",
+                            job.download_retry_count, job.max_download_retries
+                        )
+                    } else {
+                        "Starting...".into()
+                    };
                     Some(job.id.clone())
                 } else {
                     None
@@ -386,19 +421,25 @@ pub fn spawn_queue_dispatcher(
                 let mut job_source_for_ledger = String::new();
                 let mut job_channel_for_ledger: Option<String> = None;
                 let mut was_cancelled = false;
+                let mut was_deferred_retry = false;
+                let mut deferred_attempt = 0u32;
+                let mut deferred_max = 0u32;
+                let mut workspace_touched = false;
 
                 {
                     let mut jobs = eng_c.jobs.write();
-                    if let Some(j) = jobs.iter_mut().find(|x| x.id == job_id) {
-                        job_name_for_log = j.name.clone();
-                        job_source_for_ledger = j.source_video.clone();
-                        job_channel_for_ledger = j.channel_id.clone();
+                    if let Some(pos) = jobs.iter().position(|x| x.id == job_id) {
+                        job_name_for_log = jobs[pos].name.clone();
+                        job_source_for_ledger = jobs[pos].source_video.clone();
+                        job_channel_for_ledger = jobs[pos].channel_id.clone();
                         match &result {
                             Ok(outputs) => {
+                                let j = &mut jobs[pos];
                                 j.status = JobStatus::Completed;
                                 j.progress = 100.0;
                                 j.stage = format!("Done in {:.1}s", elapsed);
                                 j.output_files = outputs.clone();
+                                j.deferred_reason = None;
                                 j.eta_sec = Some(0.0);
                                 j.finished_at = Some(chrono::Local::now().to_rfc3339());
                                 history_rec = Some(HistoryEntry {
@@ -416,49 +457,126 @@ pub fn spawn_queue_dispatcher(
                                     bg_color: j.legacy_bg_color.clone(),
                                 });
 
-                                // Auto-move JSON from CAN_LAM -> DA_XONG if watched
+                                // Auto-move JSON from CAN_LAM -> DA_XONG (exact TikTok_Tool_Pro behavior)
                                 if cfg_snapshot.watcher.auto_move_completed {
                                     if let (Some(src), Some(done_dir)) =
                                         (&j.source_json_path, &j.watch_done_dir)
                                     {
-                                        if move_json_file(Path::new(src), Path::new(done_dir), None)
-                                            .is_ok()
+                                        if let Ok(dst) =
+                                            move_json_file(Path::new(src), Path::new(done_dir))
                                         {
-                                            moved_note = format!(" (moved JSON to {})", done_dir);
+                                            let fname = dst
+                                                .file_name()
+                                                .and_then(|s| s.to_str())
+                                                .unwrap_or("");
+                                            let ver = if j.source_format.eq_ignore_ascii_case("v1")
+                                            {
+                                                "v1"
+                                            } else {
+                                                "v2"
+                                            };
+                                            workspace::record_json_error(
+                                                &data_dir_c,
+                                                &format!("{}:{}", ver, fname),
+                                                None,
+                                            );
+                                            moved_note = format!(" (moved JSON to DA_XONG)");
+                                            workspace_touched = true;
                                         }
                                     }
                                 }
                             }
                             Err(err) => {
+                                let raw_err = err.to_string();
+                                let is_dl_err = raw_err.starts_with("__DL_ERR__:");
+                                let clean_err = raw_err
+                                    .strip_prefix("__DL_ERR__:")
+                                    .unwrap_or(&raw_err)
+                                    .to_string();
+
                                 if cancel_flag.load(Ordering::Relaxed) {
                                     was_cancelled = true;
+                                    let j = &mut jobs[pos];
                                     j.status = JobStatus::Cancelled;
                                     j.stage = "Cancelled".into();
+                                    j.eta_sec = None;
+                                    j.finished_at = Some(chrono::Local::now().to_rfc3339());
+                                } else if is_dl_err
+                                    && jobs[pos].download_retry_count
+                                        < jobs[pos].max_download_retries
+                                {
+                                    // Rollback & defer to the back of the queue so all other links run first
+                                    let mut j = jobs.remove(pos);
+                                    j.download_retry_count += 1;
+                                    deferred_attempt = j.download_retry_count;
+                                    deferred_max = j.max_download_retries;
+                                    j.status = JobStatus::Pending;
+                                    j.progress = 0.0;
+                                    j.fps = 0.0;
+                                    j.speed_x = 0.0;
+                                    j.eta_sec = None;
+                                    j.error = None;
+                                    j.deferred_reason = Some(clean_err.clone());
+                                    j.stage = format!(
+                                        "Deferred retry {}/{} (waiting other links)",
+                                        j.download_retry_count, j.max_download_retries
+                                    );
+                                    let cooldown_sec = (5 * j.download_retry_count as u64).min(20);
+                                    eng_c.retry_cooldowns.write().insert(
+                                        j.id.clone(),
+                                        std::time::Instant::now()
+                                            + std::time::Duration::from_secs(cooldown_sec),
+                                    );
+                                    jobs.push(j);
+                                    was_deferred_retry = true;
                                 } else {
+                                    let j = &mut jobs[pos];
                                     j.status = JobStatus::Failed;
                                     j.stage = "Failed".into();
-                                    j.error = Some(err.to_string());
+                                    j.error = Some(clean_err.clone());
+                                    j.eta_sec = None;
+                                    j.finished_at = Some(chrono::Local::now().to_rfc3339());
                                     if cfg_snapshot.watcher.auto_move_completed {
                                         if let (Some(src), Some(fail_dir)) =
                                             (&j.source_json_path, &j.watch_failed_dir)
                                         {
-                                            let _ = move_json_file(
-                                                Path::new(src),
-                                                Path::new(fail_dir),
-                                                Some(&err.to_string()),
-                                            );
+                                            if let Ok(dst) =
+                                                move_json_file(Path::new(src), Path::new(fail_dir))
+                                            {
+                                                let fname = dst
+                                                    .file_name()
+                                                    .and_then(|s| s.to_str())
+                                                    .unwrap_or("");
+                                                let ver = if j
+                                                    .source_format
+                                                    .eq_ignore_ascii_case("v1")
+                                                {
+                                                    "v1"
+                                                } else {
+                                                    "v2"
+                                                };
+                                                workspace::record_json_error(
+                                                    &data_dir_c,
+                                                    &format!("{}:{}", ver, fname),
+                                                    Some(&clean_err),
+                                                );
+                                                workspace_touched = true;
+                                            }
                                         }
                                     }
                                 }
-                                j.eta_sec = None;
-                                j.finished_at = Some(chrono::Local::now().to_rfc3339());
                             }
                         }
                     }
                 }
 
+                if workspace_touched {
+                    let _ = app_c.emit("workspace-updated", true);
+                }
+
                 match &result {
                     Ok(outputs) => {
+                        eng_c.retry_cooldowns.write().remove(&job_id);
                         eng_c.push_log(
                             &app_c,
                             "success",
@@ -508,31 +626,46 @@ pub fn spawn_queue_dispatcher(
                         }
                     }
                     Err(err) => {
-                        eng_c.push_log(
-                            &app_c,
-                            "error",
-                            Some(&job_id),
-                            format!("[ERR] Job '{}' failed: {}", job_name_for_log, err),
-                        );
-
-                        if !was_cancelled
-                            && cfg_snapshot.notifications.notify_on_job_failed
-                            && (cfg_snapshot.notifications.zalo_enabled
-                                || cfg_snapshot.notifications.telegram_enabled)
-                        {
-                            let notif_cfg = cfg_snapshot.notifications.clone();
-                            let msg = format!(
-                                "[TikTok Studio RS] Render FAILED\nJob: {}\nError: {}",
-                                job_name_for_log, err
+                        let raw_err = err.to_string();
+                        let clean_err = raw_err.strip_prefix("__DL_ERR__:").unwrap_or(&raw_err);
+                        if was_deferred_retry {
+                            eng_c.push_log(
+                                &app_c,
+                                "warn",
+                                Some(&job_id),
+                                format!(
+                                    "[ROLLBACK] Download failed for '{}' -> moved to back of queue for retry {}/{} after other links finish ({})",
+                                    job_name_for_log, deferred_attempt, deferred_max, clean_err
+                                ),
                             );
-                            let app_n = app_c.clone();
-                            let eng_n = eng_c.clone();
-                            let jid_n = job_id.clone();
-                            tauri::async_runtime::spawn(async move {
-                                for (lvl, line) in notifier::notify_all(&notif_cfg, &msg).await {
-                                    eng_n.push_log(&app_n, &lvl, Some(&jid_n), line);
-                                }
-                            });
+                        } else {
+                            eng_c.retry_cooldowns.write().remove(&job_id);
+                            eng_c.push_log(
+                                &app_c,
+                                "error",
+                                Some(&job_id),
+                                format!("[ERR] Job '{}' failed: {}", job_name_for_log, clean_err),
+                            );
+
+                            if !was_cancelled
+                                && cfg_snapshot.notifications.notify_on_job_failed
+                                && (cfg_snapshot.notifications.zalo_enabled
+                                    || cfg_snapshot.notifications.telegram_enabled)
+                            {
+                                let notif_cfg = cfg_snapshot.notifications.clone();
+                                let msg = format!(
+                                    "[TikTok Studio RS] Render FAILED\nJob: {}\nError: {}",
+                                    job_name_for_log, clean_err
+                                );
+                                let app_n = app_c.clone();
+                                let eng_n = eng_c.clone();
+                                let jid_n = job_id.clone();
+                                tauri::async_runtime::spawn(async move {
+                                    for (lvl, line) in notifier::notify_all(&notif_cfg, &msg).await {
+                                        eng_n.push_log(&app_n, &lvl, Some(&jid_n), line);
+                                    }
+                                });
+                            }
                         }
                     }
                 }
@@ -549,9 +682,9 @@ pub fn spawn_queue_dispatcher(
     });
 }
 
-fn move_json_file(src: &Path, dst_dir: &Path, error_text: Option<&str>) -> Result<()> {
+fn move_json_file(src: &Path, dst_dir: &Path) -> Result<PathBuf> {
     if !src.exists() {
-        return Ok(());
+        return Err(anyhow!("Source JSON no longer exists"));
     }
     std::fs::create_dir_all(dst_dir)?;
     let fname = src
@@ -560,18 +693,17 @@ fn move_json_file(src: &Path, dst_dir: &Path, error_text: Option<&str>) -> Resul
     let mut dst = dst_dir.join(fname);
     if dst.exists() {
         let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("job");
-        let ts = chrono::Local::now().format("%H%M%S");
-        dst = dst_dir.join(format!("{}_{}.json", stem, ts));
+        let mut idx = 1u32;
+        while dst.exists() && idx < 1000 {
+            dst = dst_dir.join(format!("{} ({}).json", stem, idx));
+            idx += 1;
+        }
     }
     std::fs::rename(src, &dst).or_else(|_| {
         std::fs::copy(src, &dst)?;
         std::fs::remove_file(src)
     })?;
-    if let Some(err) = error_text {
-        let err_file = dst.with_extension("error.txt");
-        let _ = std::fs::write(err_file, err);
-    }
-    Ok(())
+    Ok(dst)
 }
 
 fn append_history_entry(history_path: &Path, entry: HistoryEntry) {
@@ -651,7 +783,8 @@ async fn execute_job(
                 engine.push_log(app, "info", Some(job_id), msg);
             }
         })
-        .await?;
+        .await
+        .map_err(|e| anyhow!("__DL_ERR__:{}", e))?;
 
     if cancel_flag.load(Ordering::Relaxed) {
         return Err(anyhow!("Cancelled by user"));
@@ -733,8 +866,8 @@ async fn execute_job(
         let out_file = job_folder.join(&filename);
         let mut ass_temp: Option<PathBuf> = None;
 
-        // Stage 2: Optional Auto-Sub transcription
-        if job.auto_sub {
+        // Stage 2: Optional Auto-Sub transcription (respects template subtitle visibility)
+        if job.auto_sub && template.subtitle_style.enabled {
             update_job_fields(engine, app, job_id, |j| {
                 j.status = JobStatus::Transcribing;
                 j.current_part = part_num;
