@@ -1,6 +1,6 @@
 [package]
 name = "tiktok-studio-rs"
-version = "1.0.0"
+version = "1.1.0"
 description = "High-performance Rust TikTok batch video studio"
 authors = ["TikTok Studio RS"]
 edition = "2021"
